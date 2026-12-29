@@ -12,6 +12,7 @@
 
 <p align="center">
   <a href="https://github.com/PaeoniaOS/mesa-ohos/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/PaeoniaOS/mesa-ohos/actions/workflows/ci.yml/badge.svg" /></a>
+  <img alt="Status: RFC / Directory Scaffold" src="https://img.shields.io/badge/Status-RFC%20%2F%20Directory%20Scaffold-D97706" />
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-23644C" /></a>
   <a href="https://paeoniaos.com/architecture/graphics-and-sidecar"><img alt="Docs" src="https://img.shields.io/badge/Docs-paeoniaos.com-D62846" /></a>
 </p>
@@ -23,8 +24,12 @@
   <a href="https://github.com/PaeoniaOS-Devices">PaeoniaOS-Devices</a>
 </p>
 
+> [!IMPORTANT]
+> **Status: RFC / Directory Scaffold (No Source Code Yet).**
+> This repository currently defines the planned directory boundaries and RFC documentation only. It contains **no compilable Mesa patches, build scripts, or Vulkan ICD JSON files yet**, and current CI runs documentation and repository hygiene checks only (zero code compilation).
+
 > [!NOTE]
-> PaeoniaOS is **not a standalone operating system** or distribution. This repository holds `MIT`-licensed patches, Meson/GN build recipes, and text manifests only (zero binaries), powering open-source **Route A (Pure OSS)** graphics and Mesa fallback in `PaeoniaOS/core`. See [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md).
+> PaeoniaOS is **not a standalone operating system** or distribution. Once code lands, this repository will hold `MIT`-licensed patches, Meson/GN build recipes, and text manifests only (zero binaries) for **Route A (Pure OSS)** graphics and Mesa fallback. See [`PaeoniaOS/.github/LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md).
 
 ## Role in the Core Runtime Stack
 
@@ -56,6 +61,16 @@
 - Silicon-specific wrappers stay in `PaeoniaOS-Devices/*-bsp`, while shared WSI and Mesa build patches are maintained here to prevent duplicate forks.
 
 </details>
+
+## References & Credits
+
+- [Mesa 3D Portal](https://www.mesa3d.org/) & [Mesa 3D GitLab](https://gitlab.freedesktop.org/mesa/mesa) (`MIT`)
+- [Mesa Freedreno / Turnip Docs](https://docs.mesa3d.org/drivers/freedreno.html) (`MIT`)
+- [Mesa Panfrost / PanVK Docs](https://docs.mesa3d.org/drivers/panfrost.html) (`MIT`)
+- [Mesa PowerVR Docs](https://docs.mesa3d.org/drivers/powervr.html) (`MIT`)
+- [Mesa Venus Docs](https://docs.mesa3d.org/drivers/venus.html), [Mesa Zink Docs](https://docs.mesa3d.org/drivers/zink.html), & [`virglrenderer`](https://gitlab.freedesktop.org/virgl/virglrenderer) (`MIT`)
+- [Khronos Vulkan](https://www.vulkan.org/), [Linux DRM/KMS Docs](https://docs.kernel.org/gpu/index.html), & [OpenHarmony](https://www.openharmony.cn/)
+- Full upstream reference catalog: [paeoniaos.com/community/references](https://paeoniaos.com/community/references)
 
 ## Workflow & License
 
