@@ -13,11 +13,18 @@
 | Directory | Purpose |
 | :--- | :--- |
 | [`wsi-ohos/`](wsi-ohos/) | OpenHarmony NativeWindow / DRM-KMS Window System Integration (WSI) patches for Mesa EGL & Vulkan. |
-| [`turnip/`](turnip/) | Qualcomm Adreno Freedreno / Turnip Vulkan driver recipes and OHOS build patches. |
+| [`turnip/`](turnip/) | Qualcomm Adreno Vulkan (`Turnip` for modern Adreno `SM8250`/`SM8550`/`SM8850`) and legacy OpenGL ES / Gallium (`Freedreno` `FD5xx`, such as `SDM660` Adreno 512) driver recipes and OHOS build patches. |
 | [`panvk/`](panvk/) | ARM Mali Panfrost / PanVK open-source driver recipes and OHOS build patches. |
-| [`venus/`](venus/) | VirtIO-GPU Venus / Zink paravirtualized graphics recipes for bring-up and container graphics. |
-| [`icd/`](icd/) | Pure-text Vulkan ICD JSON manifests and EGL vendor loader configuration templates. |
+| [`venus/`](venus/) | VirtIO-GPU Venus / Zink paravirtualized and Vulkan-layered OpenGL ES recipes (also coordinating with Imagination `PowerVR` `pvr` + Zink bring-up such as Apple A9). |
+| [`icd/`](icd/) | Pure-text Vulkan ICD JSON manifests (`Turnip`, `PanVK`, `PowerVR`, `Venus`) and EGL vendor loader configuration templates. |
 | [`scripts/`](scripts/) | Cross-compilation Meson cross-files, patch-apply helpers, and offline verification scripts. |
+
+## Driver Coverage & Collaboration Scope
+
+- **Shared WSI & Loader Foundation (`wsi-ohos/`, `icd/`)**: Common OpenHarmony NativeWindow / DRM-KMS WSI patches and ICD templates shared across all GPU families.
+- **Qualcomm Adreno (`Turnip` & `Freedreno` `FD5xx`)**: Modern Adreno Vulkan (`Turnip`) and legacy Adreno (`Freedreno` `FD5xx`, e.g., Snapdragon 660 `SDM660` Adreno 512) share OHOS WSI/Meson infrastructure in this repository while silicon-specific wrappers live in `PaeoniaOS-Devices/qualcomm-*-bsp`.
+- **Imagination `PowerVR` (`pvr` + Zink)**: Collaborates with `wsi-ohos/`, `venus/` (Zink layering), and `icd/` for experimental PowerVR Vulkan + Zink graphics bring-up on platforms such as Apple A9 (`S8000` / `S8003`).
+- **ARM Mali (`PanVK` / `Panfrost`) & VirtIO-GPU (`Venus` / `Zink`)**: Open-source Mali and paravirtualized graphics tracks reusing the same OHOS WSI and cross-compilation pipeline.
 
 ## Collaboration & Zero Duplication
 

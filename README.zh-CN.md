@@ -13,11 +13,18 @@
 | 目录 | 职责范围 |
 | :--- | :--- |
 | [`wsi-ohos/`](wsi-ohos/README.zh-CN.md) | 面向 OpenHarmony NativeWindow 与 DRM-KMS 的 Mesa EGL / Vulkan 窗口系统集成（WSI）补丁。 |
-| [`turnip/`](turnip/README.zh-CN.md) | 高通 Adreno Freedreno / Turnip 开源 Vulkan 驱动配方与 OHOS 编译补丁。 |
+| [`turnip/`](turnip/README.zh-CN.md) | 高通 Adreno 开源图形驱动配方与 OHOS 编译补丁，覆盖新代 `Turnip` Vulkan（`SM8250`/`SM8550`/`SM8850`）与旧代 `Freedreno`（`FD5xx`，如 `SDM660` Adreno 512）。 |
 | [`panvk/`](panvk/README.zh-CN.md) | ARM Mali Panfrost / PanVK 开源图形驱动配方与 OHOS 编译补丁。 |
-| [`venus/`](venus/README.zh-CN.md) | 面向早期点亮与容器图形的 VirtIO-GPU Venus / Zink 构建配方。 |
-| [`icd/`](icd/README.zh-CN.md) | 纯文本 Vulkan ICD JSON 清单与 EGL 驱动加载配置模板。 |
+| [`venus/`](venus/README.zh-CN.md) | VirtIO-GPU Venus / Zink 半虚拟化与 Vulkan 叠层 OpenGL ES 配方（亦协同 Imagination `PowerVR` `pvr` + Zink 方案，如 Apple A9）。 |
+| [`icd/`](icd/README.zh-CN.md) | 纯文本 Vulkan ICD JSON 清单（覆盖 `Turnip`、`PanVK`、`PowerVR`、`Venus`）与 EGL 驱动加载配置模板。 |
 | [`scripts/`](scripts/README.zh-CN.md) | Meson 交叉编译配置文件、补丁应用脚本与离线语法校验工具。 |
+
+## 驱动覆盖范围与协同定位
+
+- **通用 WSI 与加载器底座（`wsi-ohos/`、`icd/`）**：各 GPU 驱动方向统一共享的 OpenHarmony NativeWindow / DRM-KMS 窗口系统集成补丁与 ICD 清单模板。
+- **高通 Adreno（`Turnip` 与旧代 `Freedreno` `FD5xx`）**：新代 Adreno Vulkan（`Turnip`）与旧代 Adreno 开源驱动（`Freedreno` `FD5xx`，如骁龙 660 `SDM660` Adreno 512）在本仓共用 OHOS WSI 与 Meson 构建基础设施，板级胶水留在各 `PaeoniaOS-Devices/qualcomm-*-bsp`。
+- **Imagination `PowerVR`（`pvr` + Zink）**：面向 Apple A9（`S8000` / `S8003`）等平台的实验性 PowerVR Vulkan + Zink 图形加速方向，与本仓 `wsi-ohos/`、`venus/`（Zink 叠层）及 `icd/` 协同演进。
+- **ARM Mali（`PanVK` / `Panfrost`）与 VirtIO-GPU（`Venus` / `Zink`）**：与上述方向共用同一套 OHOS WSI 与交叉编译流水线，避免多仓重复打补丁。
 
 ## 协同与防重复约定
 
