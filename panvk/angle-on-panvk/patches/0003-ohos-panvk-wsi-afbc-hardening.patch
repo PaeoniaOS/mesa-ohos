@@ -1,0 +1,1621 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PaeoniaOS Contributors <mesa-ohos-dev@example.invalid>
+Date: Thu, 24 Dec 2026 16:56:20 +0800
+Subject: [PATCH 3/3] ohos/panvk: harden WSI handle validation, 4K AFBC, and FD ownership (4K AFBC,
+ foreign barrier, vtable gate, P010, FD ownership, MSAA)
+
+License: BSD-3-Clause
+---
+ .../renderer/vulkan/ohos/DisplayVkOhos.cpp    |  26 +-
+ .../vulkan/ohos/ImageSiblingVkOhos.cpp        | 146 +++++---
+ .../renderer/vulkan/ohos/OhosDjmdUtils.cpp    | 326 +++++++++++++++---
+ .../renderer/vulkan/ohos/OhosDjmdUtils.h      | 136 +++++++-
+ .../vulkan/ohos/WindowSurfaceVkOhos.cpp       | 279 ++++++++++-----
+ .../vulkan/ohos/WindowSurfaceVkOhos.h         |  16 +
+ src/libANGLE/renderer/vulkan/vk_helpers.cpp   |  37 ++
+ src/libANGLE/renderer/vulkan/vk_helpers.h     |   9 +
+ src/libANGLE/renderer/vulkan/vk_renderer.cpp  |  69 +++-
+ src/libANGLE/renderer/vulkan/vk_renderer.h    |   3 +
+ src/libANGLE/renderer/vulkan/vk_utils.cpp     |  47 +++
+ src/libANGLE/renderer/vulkan/vk_utils.h       |  11 +
+ 12 files changed, 894 insertions(+), 211 deletions(-)
+
+diff --git a/src/libANGLE/renderer/vulkan/ohos/DisplayVkOhos.cpp b/src/libANGLE/renderer/vulkan/ohos/DisplayVkOhos.cpp
+index 2c1a1f6..93c85e9 100644
+--- a/src/libANGLE/renderer/vulkan/ohos/DisplayVkOhos.cpp
++++ b/src/libANGLE/renderer/vulkan/ohos/DisplayVkOhos.cpp
+@@ -98,8 +98,25 @@ egl::ConfigSet DisplayVkOhos::generateConfigs()
+         depthStencilFormats.push_back(GL_STENCIL_INDEX8);
+     }
+ 
+-    return egl_vk::GenerateConfigs(colorFormats.data(), colorFormats.size(),
+-                                   depthStencilFormats.data(), depthStencilFormats.size(), this);
++    egl::ConfigSet allConfigs = egl_vk::GenerateConfigs(
++        colorFormats.data(), colorFormats.size(), depthStencilFormats.data(),
++        depthStencilFormats.size(), this);
++
++    // Filter out multisampled window configs (samples > 1) because WindowSurfaceVkOhos presents
++    // single-sample DMA-BUF / VK_OHOS_native_buffer slots directly (offscreen FBOs still support
++    // full PanVK MSAA). Also strip EGL_LOCK_SURFACE_BIT_KHR as lockSurface is unsupported.
++    egl::ConfigSet filteredConfigs;
++    for (auto &entry : allConfigs)
++    {
++        egl::Config cfg = entry.second;
++        if (cfg.samples > 1 || cfg.sampleBuffers > 0)
++        {
++            continue;
++        }
++        cfg.surfaceType &= ~EGL_LOCK_SURFACE_BIT_KHR;
++        filteredConfigs.add(cfg);
++    }
++    return filteredConfigs;
+ }
+ 
+ void DisplayVkOhos::checkConfigSupport(egl::Config *config)
+@@ -160,8 +177,9 @@ void DisplayVkOhos::generateExtensions(egl::DisplayExtensions *outExtensions) co
+     DisplayVkLinux::generateExtensions(outExtensions);
+ 
+     outExtensions->imageNativeBufferOHOS =
+-        getFeatures().supportsExternalMemoryDmaBuf.enabled &&
+-        getFeatures().supportsImageDrmFormatModifier.enabled;
++        (getFeatures().supportsExternalMemoryDmaBuf.enabled &&
++         getFeatures().supportsImageDrmFormatModifier.enabled) ||
++        mRenderer->supportsOhosNativeBuffer();
+     outExtensions->swapBuffersWithDamage = true;
+     outExtensions->partialUpdateKHR      = true;
+ }
+diff --git a/src/libANGLE/renderer/vulkan/ohos/ImageSiblingVkOhos.cpp b/src/libANGLE/renderer/vulkan/ohos/ImageSiblingVkOhos.cpp
+index 272c44c..028b852 100644
+--- a/src/libANGLE/renderer/vulkan/ohos/ImageSiblingVkOhos.cpp
++++ b/src/libANGLE/renderer/vulkan/ohos/ImageSiblingVkOhos.cpp
+@@ -134,11 +134,13 @@ egl::Error ImageSiblingVkOhos::ValidateNativeBuffer(vk::Renderer *renderer,
+         return egl::Error(EGL_BAD_PARAMETER, "Null renderer or OHOS native buffer.");
+     }
+ 
+-    if (!renderer->getFeatures().supportsExternalMemoryDmaBuf.enabled ||
+-        !renderer->getFeatures().supportsImageDrmFormatModifier.enabled)
++    const bool hasDmaBuf = renderer->getFeatures().supportsExternalMemoryDmaBuf.enabled &&
++                           renderer->getFeatures().supportsImageDrmFormatModifier.enabled;
++    const bool hasOhosNative = renderer->supportsOhosNativeBuffer();
++    if (!hasDmaBuf && !hasOhosNative)
+     {
+         return egl::Error(EGL_BAD_ACCESS,
+-                          "Vulkan driver lacks DMA-BUF or DRM format modifier extensions.");
++                          "Vulkan driver lacks DMA-BUF modifier and VK_OHOS_native_buffer.");
+     }
+ 
+     ohos::OhosResolvedBuffer resolved{};
+@@ -154,6 +156,15 @@ egl::Error ImageSiblingVkOhos::ValidateNativeBuffer(vk::Renderer *renderer,
+                           "OHOS BufferHandle failed bounds or 'DJMD' AFBC modifier validation.");
+     }
+ 
++    if (ohos::SelectOhosVulkanImportPath(
++            meta, hasOhosNative, renderer->getFeatures().supportsExternalMemoryDmaBuf.enabled,
++            renderer->getFeatures().supportsImageDrmFormatModifier.enabled) ==
++        ohos::OhosVulkanImportPath::Reject)
++    {
++        return egl::Error(EGL_BAD_PARAMETER,
++                          "OHOS 4K AFBC / single-plane YUV AFBC requires VK_OHOS_native_buffer.");
++    }
++
+     const GLenum glFmt =
+         static_cast<GLenum>(ohos::OhosPixelFormatToGLInternalFormat(meta.normalizedFormat));
+     if (glFmt == GL_NONE)
+@@ -205,12 +216,87 @@ angle::Result ImageSiblingVkOhos::initImpl(DisplayVk *displayVk)
+     const angle::FormatID formatID = vk::GetFormatIDFromVkFormat(vkFormat);
+     ANGLE_VK_CHECK(displayVk, formatID != angle::FormatID::NONE, VK_ERROR_FORMAT_NOT_SUPPORTED);
+ 
++    const ohos::OhosVulkanImportPath importPath = ohos::SelectOhosVulkanImportPath(
++        meta, renderer->supportsOhosNativeBuffer(),
++        renderer->getFeatures().supportsExternalMemoryDmaBuf.enabled,
++        renderer->getFeatures().supportsImageDrmFormatModifier.enabled);
++    ANGLE_VK_CHECK(displayVk, importPath != ohos::OhosVulkanImportPath::Reject,
++                   VK_ERROR_FORMAT_NOT_SUPPORTED);
++
++    VkImageCreateFlags createFlags =
++        mHasProtectedContent ? VK_IMAGE_CREATE_PROTECTED_BIT : vk::kVkImageCreateFlagsNone;
++
++    vk::YcbcrConversionDesc conversionDesc{};
++    if (mYUV)
++    {
++        ANGLE_VK_CHECK(displayVk, renderer->getFeatures().supportsYUVSamplerConversion.enabled,
++                       VK_ERROR_FEATURE_NOT_PRESENT);
++        const VkSamplerYcbcrModelConversion model =
++            meta.is10Bit ? VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709
++                         : VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601;
++        const VkComponentMapping swizzle =
++            meta.swapUv ? VkComponentMapping{VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G,
++                                             VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_A}
++                        : VkComponentMapping{VK_COMPONENT_SWIZZLE_IDENTITY,
++                                             VK_COMPONENT_SWIZZLE_IDENTITY,
++                                             VK_COMPONENT_SWIZZLE_IDENTITY,
++                                             VK_COMPONENT_SWIZZLE_IDENTITY};
++        const vk::YcbcrLinearFilterSupport linearSupport =
++            renderer->hasImageFormatFeatureBits(
++                formatID, VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT)
++                ? vk::YcbcrLinearFilterSupport::Supported
++                : vk::YcbcrLinearFilterSupport::Unsupported;
++        conversionDesc.update(renderer, 0, model, VK_SAMPLER_YCBCR_RANGE_ITU_NARROW,
++                              VK_CHROMA_LOCATION_COSITED_EVEN, VK_CHROMA_LOCATION_COSITED_EVEN,
++                              vk::kDefaultYCbCrChromaFilter, swizzle, formatID, linearSupport);
++    }
++
++    std::unique_ptr<vk::ImageHelper> image(new vk::ImageHelper(VK_IMAGE_TYPE_2D));
++    VkExtent3D vkExtents;
++    gl_vk::GetExtent(mSize, &vkExtents);
++
++    if (importPath == ohos::OhosVulkanImportPath::VkOhosNativeBuffer)
++    {
++        // Route 4K AFBC and single-plane packed YUV AFBC via PanVK VK_OHOS_native_buffer
++        // (VkNativeBufferOHOS) using the marshaled 64B OHBufferHandle layout so PanVK propagates
++        // afbc_header_align_B=4096 (1440x3200 body_offset=0x47000) and plane_count=1 cleanly.
++        std::vector<uint8_t> bh64Storage;
++        ANGLE_VK_CHECK(displayVk, ohos::MarshalOhosBufferHandleToPanVk64(bh, meta, &bh64Storage),
++                       VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
++        ohos::VkNativeBufferOhosCreateInfo nativeBufInfo = {};
++        nativeBufInfo.sType  = ohos::kVkStructureTypeNativeBufferOhos;
++        nativeBufInfo.pNext  = nullptr;
++        nativeBufInfo.handle = reinterpret_cast<ohos::PanVkOhosBufferHandle64 *>(bh64Storage.data());
++
++        VkImageUsageFlags usageFlags = kOhosTransferUsage | kOhosTextureUsage;
++        if (!mYUV)
++        {
++            usageFlags |= kOhosColorRenderUsage;
++        }
++        mTextureable = true;
++        mRenderable  = !mYUV;
++
++        ANGLE_TRY(image->initExternal(
++            displayVk, gl::TextureType::_2D, vkExtents, formatID, formatID, 1, usageFlags,
++            createFlags, vk::ImageAccess::ExternalPreInitialized, &nativeBufInfo,
++            gl::OwnerLevel(0), 1, 1, /*isRobustResourceInitEnabled=*/false, mHasProtectedContent,
++            vk::TileMemory::Prohibited, conversionDesc, nullptr,
++            vk::ImageFormatReinterpretability::None));
++
++        // panvk_ohos_create_native_image already duped h->fd, allocated, and bound ohos_memory.
++        image->initExternallyBoundMemory(static_cast<VkDeviceSize>(bh->size),
++                                         vk::kForeignDeviceQueueIndex);
++        mImage = image.release();
++        return angle::Result::Continue;
++    }
++
+     VkDrmFormatModifierPropertiesEXT modProps = {};
+     ANGLE_VK_CHECK(displayVk,
+                    QueryModifierProperties(renderer, vkFormat, meta.drmModifier, &modProps),
+                    VK_ERROR_FORMAT_NOT_SUPPORTED);
+ 
+-    // Ensure plane count matches driver expectations (1 plane for AFBC/RGB, 2/3 for linear YUV).
++    // Ensure plane count matches driver expectations (1 plane for linear/AFBC RGB, 2/3 for YUV).
+     ANGLE_VK_CHECK(displayVk, modProps.drmFormatModifierPlaneCount == meta.planeCount,
+                    VK_ERROR_INCOMPATIBLE_DRIVER);
+ 
+@@ -230,9 +316,6 @@ angle::Result ImageSiblingVkOhos::initImpl(DisplayVk *displayVk)
+         usageFlags |= kOhosColorRenderUsage;
+     }
+ 
+-    VkImageCreateFlags createFlags =
+-        mHasProtectedContent ? VK_IMAGE_CREATE_PROTECTED_BIT : vk::kVkImageCreateFlagsNone;
+-
+     VkExternalImageFormatProperties extFmtProps = {};
+     extFmtProps.sType                           = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES;
+     VkImageFormatProperties2 imgFmtProps        = {};
+@@ -284,39 +367,10 @@ angle::Result ImageSiblingVkOhos::initImpl(DisplayVk *displayVk)
+     extMemCreateInfo.pNext       = &modCreateInfo;
+     extMemCreateInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+ 
+-    vk::YcbcrConversionDesc conversionDesc{};
+-    if (mYUV)
+-    {
+-        ANGLE_VK_CHECK(displayVk, renderer->getFeatures().supportsYUVSamplerConversion.enabled,
+-                       VK_ERROR_FEATURE_NOT_PRESENT);
+-        const VkSamplerYcbcrModelConversion model =
+-            meta.is10Bit ? VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709
+-                         : VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601;
+-        const VkComponentMapping swizzle =
+-            meta.swapUv ? VkComponentMapping{VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G,
+-                                             VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_A}
+-                        : VkComponentMapping{VK_COMPONENT_SWIZZLE_IDENTITY,
+-                                             VK_COMPONENT_SWIZZLE_IDENTITY,
+-                                             VK_COMPONENT_SWIZZLE_IDENTITY,
+-                                             VK_COMPONENT_SWIZZLE_IDENTITY};
+-        const vk::YcbcrLinearFilterSupport linearSupport =
+-            renderer->hasImageFormatFeatureBits(
+-                formatID, VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT)
+-                ? vk::YcbcrLinearFilterSupport::Supported
+-                : vk::YcbcrLinearFilterSupport::Unsupported;
+-        conversionDesc.update(renderer, 0, model, VK_SAMPLER_YCBCR_RANGE_ITU_NARROW,
+-                              VK_CHROMA_LOCATION_COSITED_EVEN, VK_CHROMA_LOCATION_COSITED_EVEN,
+-                              vk::kDefaultYCbCrChromaFilter, swizzle, formatID, linearSupport);
+-    }
+-
+-    // Duplicate DMA-BUF FD via RAII wrapper; ownership transfers ONLY on successful memory bind.
++    // Duplicate DMA-BUF FD via RAII wrapper; ownership transfers at vkAllocateMemory success.
+     ohos::OhosScopedFd dupFd = ohos::OhosScopedFd::DupCloexec(bh->fd);
+     ANGLE_VK_CHECK(displayVk, dupFd.valid(), VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+-    std::unique_ptr<vk::ImageHelper> image(new vk::ImageHelper(VK_IMAGE_TYPE_2D));
+-    VkExtent3D vkExtents;
+-    gl_vk::GetExtent(mSize, &vkExtents);
+-
+     ANGLE_TRY(image->initExternal(
+         displayVk, gl::TextureType::_2D, vkExtents, formatID, formatID, 1, usageFlags, createFlags,
+         vk::ImageAccess::ExternalPreInitialized, &extMemCreateInfo, gl::OwnerLevel(0), 1, 1,
+@@ -336,24 +390,26 @@ angle::Result ImageSiblingVkOhos::initImpl(DisplayVk *displayVk)
+     dedicatedInfo.pNext                         = &importFdInfo;
+     dedicatedInfo.image                         = image->getImage().getHandle();
+ 
+-    const void *allocPtrs[1]          = {&dedicatedInfo};
+     const VkMemoryPropertyFlags flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                         (mHasProtectedContent ? VK_MEMORY_PROPERTY_PROTECTED_BIT : 0);
+ 
+-    angle::Result memResult =
+-        image->initExternalMemory(displayVk, renderer->getMemoryProperties(), memReqs,
+-                                  angle::Span<const void *const>(allocPtrs, 1),
+-                                  vk::kForeignDeviceQueueIndex, flags);
++    bool fdConsumed = false;
++    angle::Result memResult = image->initExternalMemorySingleFd(
++        displayVk, renderer->getMemoryProperties(), memReqs, &dedicatedInfo,
++        vk::kForeignDeviceQueueIndex, flags, &fdConsumed);
++    if (fdConsumed)
++    {
++        // Vulkan took ownership of dupFd on vkAllocateMemory success; release RAII guard
++        // IMMEDIATELY even if vkBindImageMemory later failed to eliminate double-close.
++        (void)dupFd.release();
++    }
+     if (memResult != angle::Result::Continue)
+     {
+-        // initExternalMemory failed; dupFd stays owned by OhosScopedFd and closes cleanly.
+         image->releaseImage(renderer);
+         image->releaseStagedUpdates(renderer);
+         return memResult;
+     }
+ 
+-    // Vulkan accepted ownership of the duplicated DMA-BUF FD; release RAII guard.
+-    (void)dupFd.release();
+     mImage = image.release();
+     return angle::Result::Continue;
+ }
+diff --git a/src/libANGLE/renderer/vulkan/ohos/OhosDjmdUtils.cpp b/src/libANGLE/renderer/vulkan/ohos/OhosDjmdUtils.cpp
+index 5e11c7d..6aa6bcf 100644
+--- a/src/libANGLE/renderer/vulkan/ohos/OhosDjmdUtils.cpp
++++ b/src/libANGLE/renderer/vulkan/ohos/OhosDjmdUtils.cpp
+@@ -18,6 +18,7 @@
+ #include <fcntl.h>
+ #include <limits>
+ #include <pthread.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ 
+ namespace rx
+@@ -48,8 +49,9 @@ constexpr uint32_t kGlRgba8          = 0x8058;
+ constexpr uint32_t kGlBgra8Ext       = 0x93A1;
+ constexpr uint32_t kGlRgb10A2        = 0x8059;
+ constexpr uint32_t kGlRgba16F        = 0x881A;
+-constexpr uint32_t kGlG8B8R82Plane420Angle = 0x96B1;
+-constexpr uint32_t kGlG8B8R83Plane420Angle = 0x96B2;
++constexpr uint32_t kGlG8B8R82Plane420Angle             = 0x96B1;
++constexpr uint32_t kGlG8B8R83Plane420Angle             = 0x96B2;
++constexpr uint32_t kGlG10X6B10X6R10X62Plane420Angle    = 0x96B3;
+ 
+ // Standard DRM FourCC codes.
+ constexpr uint32_t MakeFourCC(char a, char b, char c, char d)
+@@ -98,10 +100,11 @@ void LoadRuntimeOpsLocked()
+         return p;
+     };
+ 
+-    void *libs[3] = {
++    void *libs[4] = {
+         nullptr,  // RTLD_DEFAULT first
+         dlopen("libsurface.z.so", RTLD_LAZY | RTLD_LOCAL),
+         dlopen("libnative_window.so", RTLD_LAZY | RTLD_LOCAL),
++        dlopen("libnative_buffer.so", RTLD_LAZY | RTLD_LOCAL),
+     };
+ 
+     for (void *h : libs)
+@@ -167,43 +170,97 @@ void LoadRuntimeOpsLocked()
+     }
+ }
+ 
++bool IsAlignedUserPointer(const void *ptr)
++{
++    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
++    return ptr != nullptr && (addr & (sizeof(uintptr_t) - 1U)) == 0U && addr >= 0x10000ULL;
++}
++
++bool LooksLikeNativeWindowBufferMagic(const void *ptr)
++{
++    if (!IsAlignedUserPointer(ptr))
++    {
++        return false;
++    }
++    uint32_t magic = 0U;
++    std::memcpy(&magic, reinterpret_cast<const uint8_t *>(ptr) + 0x10U, sizeof(magic));
++    if (magic != kNativeObjMagicWbuf)
++    {
++        return false;
++    }
++    // Verify +0x18 sptr<SurfaceBuffer> payload pointer (matches the OHOS WSI bridge contract).
++    // Only read after 'WBUF' magic matches so non-WBUF <= 24B allocations are never read OOB.
++    uintptr_t sfbuf = 0ULL;
++    std::memcpy(&sfbuf, reinterpret_cast<const uint8_t *>(ptr) + 0x18U, sizeof(sfbuf));
++    return sfbuf >= 0x10000ULL;
++}
++
++bool CanCallNbGetBufferHandle(const void *ptr, const OhosSurfaceOps *ops)
++{
++    if (!IsAlignedUserPointer(ptr) || !ops || !ops->nbGetBufferHandle)
++    {
++        return false;
++    }
++    // Read ONLY the first 8 bytes ([x0] vtable pointer) and verify via dladdr() that it points
++    // into a mapped executable/DSO object (matches the OHOS WSI bridge contract).
++    // Raw BufferHandle* structs begin with (int32_t fd, int32_t width), which never resolves via
++    // dladdr(), closing Bug #1 SIGSEGV even on malformed raw handles (fd=-1, RGB888, bad reserve).
++    uintptr_t vtbl = 0ULL;
++    std::memcpy(&vtbl, ptr, sizeof(vtbl));
++    if ((vtbl & 7U) != 0U || vtbl < 0x10000000ULL)
++    {
++        return false;
++    }
++    Dl_info dli{};
++    return dladdr(reinterpret_cast<const void *>(vtbl), &dli) != 0 && dli.dli_fname != nullptr;
++}
++
+ bool LooksLikeRawBufferHandle(const void *ptr)
+ {
+-    if (!ptr)
++    if (!IsAlignedUserPointer(ptr))
+     {
+         return false;
+     }
+-    const auto *bh = reinterpret_cast<const OhosBufferHandle *>(ptr);
+-    if (bh->fd < 0 || bh->fd > 1048576)
++
++    // Validate the leading 24 bytes (fd, width, stride, height, size, format) AND require fd to
++    // reference a real open descriptor before accessing offsets >= 24 (reserveFds/reserveInts).
++    // This eliminates ASan heap-buffer-overflow on <= 24B non-BufferHandle objects.
++    int32_t head[6] = {};
++    std::memcpy(head, ptr, sizeof(head));
++    const int32_t fd     = head[0];
++    const int32_t width  = head[1];
++    const int32_t stride = head[2];
++    const int32_t height = head[3];
++    const int32_t size   = head[4];
++    const int32_t format = head[5];
++
++    if (fd < 0 || fd > 1048576 || ::fcntl(fd, F_GETFD) == -1)
+     {
+         return false;
+     }
+-    if (bh->width <= 0 || bh->width > kMaxDimension || bh->height <= 0 ||
+-        bh->height > kMaxDimension || bh->stride <= 0 || bh->size <= 0)
++    struct stat st = {};
++    if (::fstat(fd, &st) != 0 || S_ISCHR(st.st_mode) || S_ISFIFO(st.st_mode) ||
++        S_ISDIR(st.st_mode) || S_ISSOCK(st.st_mode))
+     {
+         return false;
+     }
+-    if (bh->reserveFds > kMaxReserveFds || bh->reserveInts > kMaxReserveInts)
++    if (width <= 0 || width > kMaxDimension || height <= 0 || height > kMaxDimension ||
++        stride <= 0 || size <= 0)
+     {
+         return false;
+     }
+-    const int32_t norm = NormalizeOhosPixelFormat(bh->format);
++    const int32_t norm = NormalizeOhosPixelFormat(format);
+     if (OhosPixelFormatToVkFormatValue(norm) == kVkFormatUndefined)
+     {
+         return false;
+     }
+-    return ValidateOhosBufferHandle(bh);
+-}
+ 
+-bool LooksLikeNativeWindowBufferMagic(const void *ptr)
+-{
+-    if (!ptr)
++    const auto *bh = reinterpret_cast<const OhosBufferHandle *>(ptr);
++    if (bh->reserveFds > kMaxReserveFds || bh->reserveInts > kMaxReserveInts)
+     {
+         return false;
+     }
+-    uint32_t magic = 0;
+-    std::memcpy(&magic, reinterpret_cast<const uint8_t *>(ptr) + 0x10U, sizeof(magic));
+-    return magic == kNativeObjMagicWbuf;
++    return ValidateOhosBufferHandle(bh);
+ }
+ 
+ }  // namespace
+@@ -321,9 +378,10 @@ uint32_t OhosPixelFormatToGLInternalFormat(int32_t normalizedFormat)
+             return kGlRgba16F;
+         case kFmtYcbcr420Sp:
+         case kFmtYcrcb420Sp:
++            return kGlG8B8R82Plane420Angle;
+         case kFmtYcbcrP010:
+         case kFmtYcrcbP010:
+-            return kGlG8B8R82Plane420Angle;
++            return kGlG10X6B10X6R10X62Plane420Angle;
+         case kFmtYcbcr420P:
+         case kFmtYcrcb420P:
+             return kGlG8B8R83Plane420Angle;
+@@ -441,31 +499,29 @@ bool ValidateOhosDjmdModifier(int32_t normalizedFormat, uint64_t modifier)
+         return true;
+     }
+ 
++    // Strict whitelist: ARM vendor, AFBC type, block size 16x16 or 32x8 ONLY (rejects 64x4).
+     if (!IsArmAfbcModifier(modifier))
+     {
+         return false;
+     }
+ 
+-    // SPEC-01 section 2.3 hard rejections: SC (1<<9), CBR (1<<7), TILED (1<<8).
+-    if ((modifier & (kAfbcModSc | kAfbcModCbr | kAfbcModTiled)) != 0ULL)
+-    {
+-        return false;
+-    }
++    const uint64_t featureBits = (modifier & kAfbcModPayloadMask) & ~kAfbcModBlockSizeMask;
+ 
+     if (IsOhosYuvFormat(normalizedFormat))
+     {
+-        // On YUV formats, hard-reject YTR (1<<4), SPARSE (1<<6), and 3-plane YUV AFBC.
+-        if ((modifier & (kAfbcModYtr | kAfbcModSparse)) != 0ULL)
+-        {
+-            return false;
+-        }
++        // Only semi-planar 4:2:0 (NV12/NV21/P010) can use single-plane packed AFBC.
+         if (!OhosYuvSupportsSinglePlaneAfbc(normalizedFormat))
+         {
+             return false;
+         }
++        // YUV whitelist: ONLY SPLIT allowed; hard-reject YTR, SPARSE, CBR, TILED, SC, DB, BCH,
++        // USM, and any unknown/dirty high bits.
++        return (featureBits & ~kAfbcModAllowedYuvFlags) == 0ULL;
+     }
+ 
+-    return true;
++    // RGB whitelist: ONLY YTR, SPLIT, SPARSE allowed; hard-reject CBR, TILED, SC, DB, BCH, USM,
++    // and any unknown/dirty high bits.
++    return (featureBits & ~kAfbcModAllowedRgbFlags) == 0ULL;
+ }
+ 
+ bool ParseOhosDjmdMetadata(const OhosBufferHandle *bh, OhosDjmdMetadata *outMeta)
+@@ -483,6 +539,8 @@ bool ParseOhosDjmdMetadata(const OhosBufferHandle *bh, OhosDjmdMetadata *outMeta
+ 
+     const int32_t norm        = NormalizeOhosPixelFormat(bh->format);
+     outMeta->normalizedFormat = norm;
++    outMeta->width            = static_cast<uint32_t>(bh->width);
++    outMeta->height           = static_cast<uint32_t>(bh->height);
+     outMeta->isYuv            = IsOhosYuvFormat(norm);
+     outMeta->swapUv           = (norm == kFmtYcrcb420Sp || norm == kFmtYcrcbP010);
+     outMeta->is10Bit          = (norm == kFmtYcbcrP010 || norm == kFmtYcrcbP010);
+@@ -519,13 +577,23 @@ bool ParseOhosDjmdMetadata(const OhosBufferHandle *bh, OhosDjmdMetadata *outMeta
+                 }
+             }
+ 
+-            if (bh->reserveInts >= 5U)
++            if (!outMeta->isAfbc && bh->reserveInts >= 5U)
+             {
+                 const int32_t rawSliceH = bh->reserve[base + 4U];
+-                if (rawSliceH >= bh->height &&
+-                    static_cast<uint32_t>(rawSliceH) <= static_cast<uint32_t>(bh->height) + 128U)
++                if (rawSliceH > 0)
+                 {
+-                    outMeta->sliceHeight = static_cast<uint32_t>(rawSliceH);
++                    // Linear 4:2:0 YUV sliceHeight MUST be even so chroma plane height is exact.
++                    if (outMeta->isYuv && (rawSliceH & 1) != 0)
++                    {
++                        outMeta->drmModifier = kDrmFormatModInvalid;
++                        return false;
++                    }
++                    if (rawSliceH >= bh->height &&
++                        static_cast<uint32_t>(rawSliceH) <=
++                            static_cast<uint32_t>(bh->height) + 128U)
++                    {
++                        outMeta->sliceHeight = static_cast<uint32_t>(rawSliceH);
++                    }
+                 }
+             }
+         }
+@@ -587,6 +655,144 @@ bool ParseOhosDjmdMetadata(const OhosBufferHandle *bh, OhosDjmdMetadata *outMeta
+     return true;
+ }
+ 
++bool MarshalOhosBufferHandleToPanVk64(const OhosBufferHandle *src56,
++                                      const OhosDjmdMetadata &meta,
++                                      std::vector<uint8_t> *outBytes)
++{
++    if (!src56 || !meta.valid || !outBytes || !ValidateOhosBufferHandle(src56))
++    {
++        return false;
++    }
++
++    const size_t totalReserve =
++        static_cast<size_t>(src56->reserveFds) + static_cast<size_t>(src56->reserveInts);
++    outBytes->assign(sizeof(PanVkOhosBufferHandle64) + totalReserve * sizeof(int32_t), 0U);
++
++    auto *dst        = reinterpret_cast<PanVkOhosBufferHandle64 *>(outBytes->data());
++    dst->fd          = src56->fd;
++    dst->width       = src56->width;
++    dst->stride      = src56->stride;
++    dst->height      = src56->height;
++    dst->size        = src56->size;
++    // Always write normalized OHOS pixel format so panvk_ohos_valid_handle accepts HAL inputs.
++    dst->format      = meta.normalizedFormat;
++    dst->usage       = src56->usage;
++    dst->virAddr     = src56->virAddr;
++    dst->key         = 0;
++    dst->phyAddr     = src56->phyAddr;
++    dst->reserveFds  = src56->reserveFds;
++    dst->reserveInts = src56->reserveInts;
++    if (totalReserve > 0U)
++    {
++        std::memcpy(dst->reserve, src56->reserve, totalReserve * sizeof(int32_t));
++    }
++    return true;
++}
++
++uint64_t ComputePanVkAfbcBodyOffsetBytes(uint32_t width,
++                                         uint32_t height,
++                                         uint64_t drmModifier,
++                                         uint32_t afbcHeaderAlignB)
++{
++    if (width == 0U || height == 0U || !IsArmAfbcModifier(drmModifier))
++    {
++        return 0ULL;
++    }
++    const uint64_t blockSize = drmModifier & kAfbcModBlockSizeMask;
++    const uint32_t bw        = (blockSize == kAfbcModBlock32x8) ? 32U : 16U;
++    const uint32_t bh        = (blockSize == kAfbcModBlock32x8) ? 8U : 16U;
++    const uint64_t sbX       = (static_cast<uint64_t>(width) + bw - 1U) / bw;
++    const uint64_t sbY       = (static_cast<uint64_t>(height) + bh - 1U) / bh;
++    const uint64_t hdrSizeB  = sbX * sbY * 16ULL;
++
++    // Matches Mesa pan_afbc_body_offset_aligned (arch >= 6 non-TILED default 128B, or POT override).
++    uint64_t align = 128ULL;
++    if (afbcHeaderAlignB > align && (afbcHeaderAlignB & (afbcHeaderAlignB - 1U)) == 0U)
++    {
++        align = afbcHeaderAlignB;
++    }
++    return (hdrSizeB + align - 1ULL) & ~(align - 1ULL);
++}
++
++OhosVulkanImportPath SelectOhosVulkanImportPath(const OhosDjmdMetadata &meta,
++                                                bool supportsOhosNativeBuffer,
++                                                bool supportsExternalMemoryDmaBuf,
++                                                bool supportsImageDrmFormatModifier)
++{
++    if (!meta.valid)
++    {
++        return OhosVulkanImportPath::Reject;
++    }
++
++    if (meta.isAfbc)
++    {
++        // PanVK propagates afbc_header_align_B=4096 and packed single-plane AFBC YUV
++        // (plane_count=1 without hitting GetPhysicalDeviceFormatProperties2 planeCount==2) via
++        // VK_OHOS_native_buffer (VkNativeBufferOHOS). Fail closed if absent.
++        if (supportsOhosNativeBuffer)
++        {
++            return OhosVulkanImportPath::VkOhosNativeBuffer;
++        }
++        if (meta.afbcHeaderAlignB > 128U || meta.isYuv)
++        {
++            return OhosVulkanImportPath::Reject;
++        }
++        return (supportsExternalMemoryDmaBuf && supportsImageDrmFormatModifier)
++                   ? OhosVulkanImportPath::DmaBufExplicitModifier
++                   : OhosVulkanImportPath::Reject;
++    }
++
++    // Linear layouts: prefer explicit DMA-BUF modifier path (preserves custom YUV sliceHeight).
++    if (supportsExternalMemoryDmaBuf && supportsImageDrmFormatModifier)
++    {
++        return OhosVulkanImportPath::DmaBufExplicitModifier;
++    }
++    if (supportsOhosNativeBuffer && meta.sliceHeight == meta.height)
++    {
++        return OhosVulkanImportPath::VkOhosNativeBuffer;
++    }
++    return OhosVulkanImportPath::Reject;
++}
++
++bool ImportExternalFdMemoryLifecycle(OhosScopedFd *dupFd,
++                                     const ExternalFdMemOps &ops,
++                                     void *ctx,
++                                     bool *fdConsumedOut)
++{
++    if (fdConsumedOut)
++    {
++        *fdConsumedOut = false;
++    }
++    if (!dupFd || !dupFd->valid() || !ops.allocateFn || !ops.bindFn)
++    {
++        return false;
++    }
++
++    if (ops.allocateFn(ctx, dupFd->get()) != 0)
++    {
++        // Allocation failed: FD remains owned by dupFd (closed once by caller/RAII).
++        return false;
++    }
++
++    // Allocation succeeded: per VK_KHR_external_memory_fd, Vulkan owns and closes the FD.
++    // Release RAII guard IMMEDIATELY before attempting bind so bind failure cannot double-close.
++    (void)dupFd->release();
++    if (fdConsumedOut)
++    {
++        *fdConsumedOut = true;
++    }
++
++    if (ops.bindFn(ctx) != 0)
++    {
++        if (ops.freeFn)
++        {
++            ops.freeFn(ctx);
++        }
++        return false;
++    }
++    return true;
++}
++
+ bool IsOhosAfbcOptInEnabled()
+ {
+     const char *env = std::getenv("PANVK_OHOS_ALLOW_AFBC");
+@@ -669,12 +875,12 @@ bool ResolveOhosClientBufferHandle(void *clientBuffer,
+     }
+     *outResolved = OhosResolvedBuffer{};
+ 
+-    if (!clientBuffer)
++    if (!IsAlignedUserPointer(clientBuffer))
+     {
+         return false;
+     }
+ 
+-    // Check NativeWindowBuffer ('WBUF' magic at +0x10) before anything else.
++    // 1. Check NativeWindowBuffer ('WBUF' magic at +0x10 AND sfbuf >= 0x10000 at +0x18).
+     if (LooksLikeNativeWindowBufferMagic(clientBuffer))
+     {
+         if (!ops || !ops->nwGetBufferHandle)
+@@ -692,8 +898,24 @@ bool ResolveOhosClientBufferHandle(void *clientBuffer,
+         return true;
+     }
+ 
+-    // Guard against invoking OH_NativeBuffer_GetBufferHandle on a raw BufferHandle* (Bug #1):
+-    // OH_NativeBuffer_GetBufferHandle loads a C++ vtable at [x0], which SIGSEGVs on raw fd/width.
++    // 2. Check OH_NativeBuffer* via 8-byte vtable dladdr() gate BEFORE reading raw BufferHandle
++    // fields past offset 24. Prevents both Bug #1 SIGSEGV (malformed raw BufferHandle* never
++    // passes dladdr) and ASan heap-buffer-overflow on <= 24B C++ objects.
++    if (CanCallNbGetBufferHandle(clientBuffer, ops))
++    {
++        const OhosBufferHandle *bh = ops->nbGetBufferHandle(clientBuffer);
++        if (!ValidateOhosBufferHandle(bh))
++        {
++            return false;
++        }
++        outResolved->kind         = OhosClientBufferKind::NativeBuffer;
++        outResolved->retainObject = clientBuffer;
++        outResolved->handle       = bh;
++        return true;
++    }
++
++    // 3. Only if not a NativeWindowBuffer or vtable-backed OH_NativeBuffer, validate as raw 56B
++    // BufferHandle* (verifying open fd via fcntl + first 24 bytes before touching reserve fields).
+     if (LooksLikeRawBufferHandle(clientBuffer))
+     {
+         outResolved->kind         = OhosClientBufferKind::RawBufferHandle;
+@@ -702,19 +924,7 @@ bool ResolveOhosClientBufferHandle(void *clientBuffer,
+         return true;
+     }
+ 
+-    // Otherwise treat as OH_NativeBuffer* and query via libsurface.z.so.
+-    if (ops && ops->nbGetBufferHandle)
+-    {
+-        const OhosBufferHandle *bh = ops->nbGetBufferHandle(clientBuffer);
+-        if (ValidateOhosBufferHandle(bh))
+-        {
+-            outResolved->kind         = OhosClientBufferKind::NativeBuffer;
+-            outResolved->retainObject = clientBuffer;
+-            outResolved->handle       = bh;
+-            return true;
+-        }
+-    }
+-
++    // Fail closed: NEVER fall through to OH_NativeBuffer_GetBufferHandle without dladdr vtable.
+     return false;
+ }
+ 
+@@ -821,8 +1031,10 @@ PanVkFeatureDecisions EvaluatePanVkMaliG925Policy(const PanVkFeatureInputs &in)
+     d.enableLoadStoreOpNone  = in.supportsLoadStoreOpNone;
+     d.enableDynamicRendering = in.supportsDynamicRendering && in.supportsDynamicRenderingLocalRead;
+ 
+-    // Zero-copy DMA-BUF + explicit DRM modifier ('DJMD' 4K AFBC) and sync fd fencing.
+-    d.enableDmaBufZeroCopy = in.supportsExternalMemoryDmaBuf && in.supportsImageDrmFormatModifier;
++    // Zero-copy DMA-BUF + explicit DRM modifier / VK_OHOS_native_buffer ('DJMD' 4K AFBC).
++    d.enableDmaBufZeroCopy =
++        (in.supportsExternalMemoryDmaBuf && in.supportsImageDrmFormatModifier) ||
++        in.supportsOhosNativeBuffer;
+     d.enableSyncFdZeroCopy = in.supportsExternalSemaphoreFd && in.supportsExternalFenceFd;
+ 
+     // PanVK-specific safety guards:
+@@ -831,8 +1043,12 @@ PanVkFeatureDecisions EvaluatePanVkMaliG925Policy(const PanVkFeatureInputs &in)
+     // - Match upstream ANGLE guard: avoid aggressive MSRTSS flag pre-tagging on PanVK.
+     d.disablePreferMsrtssFlagByDefault = in.isMesaPanVk;
+ 
+-    // Conformant GLES 3.2 requires both geometry and tessellation shader support from Vulkan.
+-    const bool conformantEs32 = in.supportsGeometryShader && in.supportsTessellationShader;
++    // Conformant GLES 3.2 in ANGLE (vk_caps_utils.cpp:1168-1190) requires geometryShader,
++    // tessellationShader, VK_EXT_transform_feedback, and (VK_EXT_primitives_generated_query OR
++    // pipelineStatisticsQuery).
++    const bool conformantEs32 = in.supportsGeometryShader && in.supportsTessellationShader &&
++                                in.supportsTransformFeedbackExtension &&
++                                in.supportsPrimitivesGeneratedQueryOrPipelineStats;
+     d.maxConformantEsMajor    = 3;
+     d.maxConformantEsMinor    = conformantEs32 ? 2 : 1;
+     d.effectiveEsMajor        = 3;
+diff --git a/src/libANGLE/renderer/vulkan/ohos/OhosDjmdUtils.h b/src/libANGLE/renderer/vulkan/ohos/OhosDjmdUtils.h
+index 361eb9d..a19a370 100644
+--- a/src/libANGLE/renderer/vulkan/ohos/OhosDjmdUtils.h
++++ b/src/libANGLE/renderer/vulkan/ohos/OhosDjmdUtils.h
+@@ -15,6 +15,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <utility>
++#include <vector>
+ 
+ namespace rx
+ {
+@@ -53,6 +54,50 @@ static_assert(offsetof(OhosBufferHandle, reserveFds) == 0x30U, "reserveFds offse
+ static_assert(offsetof(OhosBufferHandle, reserveInts) == 0x34U, "reserveInts offset mismatch");
+ static_assert(offsetof(OhosBufferHandle, reserve) == 0x38U, "reserve offset mismatch");
+ 
++// PanVK VK_OHOS_native_buffer 64-byte OHBufferHandle wire ABI (panvk_ohos.h),
++// which includes int32_t key at +0x28 matching OpenHarmony SDK native_window/buffer_handle.h.
++struct PanVkOhosBufferHandle64
++{
++    int32_t fd;
++    int32_t width;
++    int32_t stride;
++    int32_t height;
++    int32_t size;
++    int32_t format;
++    uint64_t usage;
++    void *virAddr;
++    int32_t key;
++    uint64_t phyAddr;
++    uint32_t reserveFds;
++    uint32_t reserveInts;
++    int32_t reserve[0];
++};
++
++static_assert(sizeof(PanVkOhosBufferHandle64) == 64U, "PanVK OHBufferHandle header must be 64B");
++static_assert(offsetof(PanVkOhosBufferHandle64, virAddr) == 0x20U, "64B virAddr offset mismatch");
++static_assert(offsetof(PanVkOhosBufferHandle64, key) == 0x28U, "64B key offset mismatch");
++static_assert(offsetof(PanVkOhosBufferHandle64, phyAddr) == 0x30U, "64B phyAddr offset mismatch");
++static_assert(offsetof(PanVkOhosBufferHandle64, reserveFds) == 0x38U,
++              "64B reserveFds offset mismatch");
++static_assert(offsetof(PanVkOhosBufferHandle64, reserveInts) == 0x3cU,
++              "64B reserveInts offset mismatch");
++static_assert(offsetof(PanVkOhosBufferHandle64, reserve) == 0x40U, "64B reserve offset mismatch");
++
++// VK_OHOS_native_buffer Vulkan pNext chain constants & wire struct (vulkan_ohos.h).
++constexpr const char *kVkOhosNativeBufferExtensionName = "VK_OHOS_native_buffer";
++constexpr uint32_t kVkStructureTypeNativeBufferOhos    = 1000453001U;
++
++struct VkNativeBufferOhosCreateInfo
++{
++    uint32_t sType;
++    const void *pNext;
++    PanVkOhosBufferHandle64 *handle;
++};
++
++static_assert(sizeof(VkNativeBufferOhosCreateInfo) == 24U, "VkNativeBufferOHOS size mismatch");
++static_assert(offsetof(VkNativeBufferOhosCreateInfo, pNext) == 8U, "pNext offset mismatch");
++static_assert(offsetof(VkNativeBufferOhosCreateInfo, handle) == 16U, "handle offset mismatch");
++
+ struct OhosRegionRect
+ {
+     int32_t x;
+@@ -144,18 +189,26 @@ constexpr uint64_t kAfbcModSparse        = (1ULL << 6);
+ constexpr uint64_t kAfbcModCbr           = (1ULL << 7);
+ constexpr uint64_t kAfbcModTiled         = (1ULL << 8);
+ constexpr uint64_t kAfbcModSc            = (1ULL << 9);
++constexpr uint64_t kAfbcModDb            = (1ULL << 10);
++constexpr uint64_t kAfbcModBch           = (1ULL << 11);
++constexpr uint64_t kAfbcModUsm           = (1ULL << 12);
++
++// Strict Mali-G925 / platform DPU AFBC payload bit masks (bits [51:0]).
++constexpr uint64_t kAfbcModPayloadMask       = 0x000FFFFFFFFFFFFFULL;
++constexpr uint64_t kAfbcModAllowedRgbFlags   = kAfbcModYtr | kAfbcModSplit | kAfbcModSparse;
++constexpr uint64_t kAfbcModAllowedYuvFlags   = kAfbcModSplit;
+ 
+ constexpr uint64_t MakeArmAfbcModifier(uint64_t flags)
+ {
+-    return (kDrmFormatModVendorArm << 56) | (flags & 0x000FFFFFFFFFFFFFULL);
++    return (kDrmFormatModVendorArm << 56) | (flags & kAfbcModPayloadMask);
+ }
+ 
+ constexpr bool IsArmAfbcModifier(uint64_t mod)
+ {
++    const uint64_t blockSize = mod & kAfbcModBlockSizeMask;
+     return (mod >> 56) == kDrmFormatModVendorArm &&
+            (mod & kDrmFormatModArmTypeMask) == kDrmFormatModArmTypeAfbc &&
+-           (mod & kAfbcModBlockSizeMask) >= kAfbcModBlock16x16 &&
+-           (mod & kAfbcModBlockSizeMask) <= kAfbcModBlock64x4;
++           (blockSize == kAfbcModBlock16x16 || blockSize == kAfbcModBlock32x8);
+ }
+ 
+ // Move-only RAII file descriptor wrapper guaranteeing zero FD leaks across all error paths.
+@@ -212,6 +265,8 @@ struct OhosDjmdMetadata
+     bool swapUv                 = false;
+     bool is10Bit                = false;
+     int32_t normalizedFormat    = 0;
++    uint32_t width              = 0;
++    uint32_t height             = 0;
+     uint64_t drmModifier        = kDrmFormatModLinear;
+     uint32_t afbcHeaderAlignB   = 0;
+     uint32_t sliceHeight        = 0;
+@@ -219,6 +274,22 @@ struct OhosDjmdMetadata
+     OhosPlaneLayout planes[3]   = {};
+ };
+ 
++enum class OhosVulkanImportPath
++{
++    Reject = 0,
++    VkOhosNativeBuffer,
++    DmaBufExplicitModifier,
++};
++
++// Pure fault-injectable FD ownership state machine matching Vulkan VK_KHR_external_memory_fd:
++// vkAllocateMemory success transfers FD ownership before vkBindImageMemory runs.
++struct ExternalFdMemOps
++{
++    int (*allocateFn)(void *ctx, int fd) = nullptr;
++    int (*bindFn)(void *ctx)             = nullptr;
++    void (*freeFn)(void *ctx)            = nullptr;
++};
++
+ enum class OhosClientBufferKind
+ {
+     Invalid = 0,
+@@ -258,6 +329,30 @@ bool ValidateOhosBufferHandle(const OhosBufferHandle *bh);
+ bool ValidateOhosDjmdModifier(int32_t normalizedFormat, uint64_t modifier);
+ bool ParseOhosDjmdMetadata(const OhosBufferHandle *bh, OhosDjmdMetadata *outMeta);
+ 
++// Marshals 56-byte OhosBufferHandle + reserve[] tail to PanVK 64-byte OHBufferHandle
++// (key=0, normalized OHOS format) for VK_OHOS_native_buffer 4K AFBC / single-plane YUV AFBC.
++bool MarshalOhosBufferHandleToPanVk64(const OhosBufferHandle *src56,
++                                      const OhosDjmdMetadata &meta,
++                                      std::vector<uint8_t> *outBytes);
++
++// Computes PanVK v13 AFBC body offset (e.g. 1440x3200 16x16 with align=4096 -> 0x47000).
++uint64_t ComputePanVkAfbcBodyOffsetBytes(uint32_t width,
++                                         uint32_t height,
++                                         uint64_t drmModifier,
++                                         uint32_t afbcHeaderAlignB);
++
++// Chooses Vulkan import path (VK_OHOS_native_buffer vs DMA-BUF explicit modifier) or Fail-Closed.
++OhosVulkanImportPath SelectOhosVulkanImportPath(const OhosDjmdMetadata &meta,
++                                                bool supportsOhosNativeBuffer,
++                                                bool supportsExternalMemoryDmaBuf,
++                                                bool supportsImageDrmFormatModifier);
++
++// Executes exact-ownership DMA-BUF allocate -> release FD -> bind -> (on bind fail, free) flow.
++bool ImportExternalFdMemoryLifecycle(OhosScopedFd *dupFd,
++                                     const ExternalFdMemOps &ops,
++                                     void *ctx,
++                                     bool *fdConsumedOut);
++
+ uint32_t OhosPixelFormatToVkFormatValue(int32_t normalizedFormat);
+ uint32_t OhosPixelFormatToGLInternalFormat(int32_t normalizedFormat);
+ uint32_t OhosPixelFormatToDrmFourCC(int32_t normalizedFormat);
+@@ -289,22 +384,25 @@ void ResetOhosSurfaceOpsForTest();
+ // Structured Mali-G925 / PanVK TBDR feature policy summary (used both at runtime and in tests).
+ struct PanVkFeatureInputs
+ {
+-    bool isArmVendor                            = false;
+-    bool isMesaPanVk                            = false;
+-    bool supportsRasterizationOrderColorAccess  = false;
+-    bool supportsRasterizationOrderDepthStencil = false;
+-    bool supportsFragmentShaderInterlock        = false;
+-    bool supportsDynamicRendering               = false;
+-    bool supportsDynamicRenderingLocalRead      = false;
+-    bool supportsLoadStoreOpNone                = false;
+-    bool supportsExternalMemoryDmaBuf           = false;
+-    bool supportsImageDrmFormatModifier         = false;
+-    bool supportsExternalSemaphoreFd            = false;
+-    bool supportsExternalFenceFd                = false;
+-    bool supportsHostImageCopy                  = false;
+-    bool supportsGeometryShader                 = false;
+-    bool supportsTessellationShader             = false;
+-    bool exposeES32Override                     = false;
++    bool isArmVendor                                 = false;
++    bool isMesaPanVk                                 = false;
++    bool supportsRasterizationOrderColorAccess       = false;
++    bool supportsRasterizationOrderDepthStencil      = false;
++    bool supportsFragmentShaderInterlock             = false;
++    bool supportsDynamicRendering                    = false;
++    bool supportsDynamicRenderingLocalRead           = false;
++    bool supportsLoadStoreOpNone                     = false;
++    bool supportsExternalMemoryDmaBuf                = false;
++    bool supportsImageDrmFormatModifier              = false;
++    bool supportsOhosNativeBuffer                    = false;
++    bool supportsExternalSemaphoreFd                 = false;
++    bool supportsExternalFenceFd                     = false;
++    bool supportsHostImageCopy                       = false;
++    bool supportsGeometryShader                      = false;
++    bool supportsTessellationShader                  = false;
++    bool supportsTransformFeedbackExtension          = false;
++    bool supportsPrimitivesGeneratedQueryOrPipelineStats = false;
++    bool exposeES32Override                          = false;
+ };
+ 
+ struct PanVkFeatureDecisions
+diff --git a/src/libANGLE/renderer/vulkan/ohos/WindowSurfaceVkOhos.cpp b/src/libANGLE/renderer/vulkan/ohos/WindowSurfaceVkOhos.cpp
+index 01f4de1..1ad5b69 100644
+--- a/src/libANGLE/renderer/vulkan/ohos/WindowSurfaceVkOhos.cpp
++++ b/src/libANGLE/renderer/vulkan/ohos/WindowSurfaceVkOhos.cpp
+@@ -258,10 +258,13 @@ angle::Result WindowSurfaceVkOhos::initializeOhosImpl(ThreadSafeDisplayVk *displ
+                    mOhWindow != nullptr && ops != nullptr && ops->nwRequestBuffer != nullptr &&
+                        ops->nwFlushBuffer != nullptr && ops->nwGetBufferHandle != nullptr,
+                    VK_ERROR_INITIALIZATION_FAILED);
+-    ANGLE_VK_CHECK(displayVk,
+-                   renderer->getFeatures().supportsExternalMemoryDmaBuf.enabled &&
+-                       renderer->getFeatures().supportsImageDrmFormatModifier.enabled,
++    const bool hasDmaBuf = renderer->getFeatures().supportsExternalMemoryDmaBuf.enabled &&
++                           renderer->getFeatures().supportsImageDrmFormatModifier.enabled;
++    ANGLE_VK_CHECK(displayVk, hasDmaBuf || renderer->supportsOhosNativeBuffer(),
+                    VK_ERROR_EXTENSION_NOT_PRESENT);
++    ANGLE_VK_CHECK(displayVk,
++                   !mState.config || (mState.config->samples <= 1 && mState.config->sampleBuffers == 0),
++                   VK_ERROR_INITIALIZATION_FAILED);
+ 
+     if (ops->nwRef)
+     {
+@@ -313,17 +316,20 @@ angle::Result WindowSurfaceVkOhos::ensureDepthStencil(vk::ErrorContext *context,
+         {
+             return angle::Result::Continue;
+         }
+-        // Invalidate slot framebuffers referencing old depth/stencil image views.
++        // Invalidate slot framebuffers referencing old depth/stencil image views, merging BOTH
++        // color and depth/stencil ResourceUse so framebuffers are never freed while GPU uses DS.
++        const vk::ResourceUse dsUse = mOhosDepthStencilImage.getResourceUse();
+         for (std::unique_ptr<BufferSlot> &slot : mSlots)
+         {
+             if (!slot)
+             {
+                 continue;
+             }
+-            vk::ResourceUse use = slot->image ? slot->image->getResourceUse() : vk::ResourceUse{};
++            vk::ResourceUse fbUse = slot->image ? slot->image->getResourceUse() : vk::ResourceUse{};
++            fbUse.merge(dsUse);
+             for (auto &fbEntry : slot->framebuffers)
+             {
+-                renderer->collectGarbage(use, &fbEntry.second);
++                renderer->collectGarbage(fbUse, &fbEntry.second);
+             }
+             slot->framebuffers.clear();
+         }
+@@ -379,6 +385,13 @@ angle::Result WindowSurfaceVkOhos::importSlotImage(vk::ErrorContext *context,
+     const angle::FormatID formatID = vk::GetFormatIDFromVkFormat(vkFmt);
+     ANGLE_VK_CHECK(context, formatID != angle::FormatID::NONE, VK_ERROR_FORMAT_NOT_SUPPORTED);
+ 
++    const ohos::OhosVulkanImportPath importPath = ohos::SelectOhosVulkanImportPath(
++        meta, renderer->supportsOhosNativeBuffer(),
++        renderer->getFeatures().supportsExternalMemoryDmaBuf.enabled,
++        renderer->getFeatures().supportsImageDrmFormatModifier.enabled);
++    ANGLE_VK_CHECK(context, importPath != ohos::OhosVulkanImportPath::Reject,
++                   VK_ERROR_FORMAT_NOT_SUPPORTED);
++
+     VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+     if (renderer->getFeatures().supportsShaderFramebufferFetch.enabled ||
+@@ -387,71 +400,99 @@ angle::Result WindowSurfaceVkOhos::importSlotImage(vk::ErrorContext *context,
+         usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+     }
+ 
+-    std::array<VkSubresourceLayout, 3> vkPlanes = {};
+-    for (uint32_t i = 0; i < meta.planeCount; ++i)
+-    {
+-        vkPlanes[i].offset   = meta.planes[i].offset;
+-        vkPlanes[i].rowPitch = meta.planes[i].rowPitch;
+-        vkPlanes[i].size     = meta.planes[i].size;
+-    }
+-
+-    VkImageDrmFormatModifierExplicitCreateInfoEXT modCreateInfo = {};
+-    modCreateInfo.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT;
+-    modCreateInfo.drmFormatModifier           = meta.drmModifier;
+-    modCreateInfo.drmFormatModifierPlaneCount = meta.planeCount;
+-    modCreateInfo.pPlaneLayouts               = vkPlanes.data();
+-
+-    VkExternalMemoryImageCreateInfo extMemCreateInfo = {};
+-    extMemCreateInfo.sType       = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+-    extMemCreateInfo.pNext       = &modCreateInfo;
+-    extMemCreateInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+-
+-    ohos::OhosScopedFd dupFd = ohos::OhosScopedFd::DupCloexec(bh->fd);
+-    ANGLE_VK_CHECK(context, dupFd.valid(), VK_ERROR_OUT_OF_HOST_MEMORY);
+-
+     std::unique_ptr<vk::ImageHelper> image(new vk::ImageHelper(VK_IMAGE_TYPE_2D));
+     VkExtent3D extents = {static_cast<uint32_t>(bh->width), static_cast<uint32_t>(bh->height), 1U};
+-
+     VkImageCreateFlags createFlags =
+         mState.hasProtectedContent() ? VK_IMAGE_CREATE_PROTECTED_BIT : vk::kVkImageCreateFlagsNone;
+ 
+-    ANGLE_TRY(image->initExternal(
+-        context, gl::TextureType::_2D, extents, formatID, formatID, 1, usage, createFlags,
+-        vk::ImageAccess::ExternalPreInitialized, &extMemCreateInfo, gl::OwnerLevel(0), 1, 1,
+-        mState.isRobustResourceInitEnabled(), mState.hasProtectedContent(),
+-        vk::TileMemory::Prohibited, vk::YcbcrConversionDesc{}, nullptr,
+-        vk::ImageFormatReinterpretability::None));
+-
+-    VkMemoryRequirements memReqs = {};
+-    image->getImage().getMemoryRequirements(renderer->getDevice(), &memReqs);
+-
+-    VkImportMemoryFdInfoKHR importFdInfo = {};
+-    importFdInfo.sType                   = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+-    importFdInfo.handleType              = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+-    importFdInfo.fd                      = dupFd.get();
+-
+-    VkMemoryDedicatedAllocateInfo dedicatedInfo = {};
+-    dedicatedInfo.sType                         = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+-    dedicatedInfo.pNext                         = &importFdInfo;
+-    dedicatedInfo.image                         = image->getImage().getHandle();
+-
+-    const void *allocPtrs[1] = {&dedicatedInfo};
+-    const VkMemoryPropertyFlags memFlags =
+-        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+-        (mState.hasProtectedContent() ? VK_MEMORY_PROPERTY_PROTECTED_BIT : 0);
+-
+-    angle::Result memResult =
+-        image->initExternalMemory(context, renderer->getMemoryProperties(), memReqs,
+-                                  angle::Span<const void *const>(allocPtrs, 1),
+-                                  vk::kForeignDeviceQueueIndex, memFlags);
+-    if (memResult != angle::Result::Continue)
++    if (importPath == ohos::OhosVulkanImportPath::VkOhosNativeBuffer)
+     {
+-        image->releaseImage(renderer);
+-        image->releaseStagedUpdates(renderer);
+-        return memResult;
++        // Pass marshaled 64B OHBufferHandle through VK_OHOS_native_buffer so PanVK honors
++        // afbc_header_align_B=4096 (e.g. 1440x3200 body_offset=0x47000) without 2816B drift.
++        std::vector<uint8_t> bh64Storage;
++        ANGLE_VK_CHECK(context, ohos::MarshalOhosBufferHandleToPanVk64(bh, meta, &bh64Storage),
++                       VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
++        ohos::VkNativeBufferOhosCreateInfo nativeBufInfo = {};
++        nativeBufInfo.sType  = ohos::kVkStructureTypeNativeBufferOhos;
++        nativeBufInfo.pNext  = nullptr;
++        nativeBufInfo.handle = reinterpret_cast<ohos::PanVkOhosBufferHandle64 *>(bh64Storage.data());
++
++        ANGLE_TRY(image->initExternal(
++            context, gl::TextureType::_2D, extents, formatID, formatID, 1, usage, createFlags,
++            vk::ImageAccess::ExternalPreInitialized, &nativeBufInfo, gl::OwnerLevel(0), 1, 1,
++            mState.isRobustResourceInitEnabled(), mState.hasProtectedContent(),
++            vk::TileMemory::Prohibited, vk::YcbcrConversionDesc{}, nullptr,
++            vk::ImageFormatReinterpretability::None));
++
++        image->initExternallyBoundMemory(static_cast<VkDeviceSize>(bh->size),
++                                         vk::kForeignDeviceQueueIndex);
+     }
++    else
++    {
++        std::array<VkSubresourceLayout, 3> vkPlanes = {};
++        for (uint32_t i = 0; i < meta.planeCount; ++i)
++        {
++            vkPlanes[i].offset   = meta.planes[i].offset;
++            vkPlanes[i].rowPitch = meta.planes[i].rowPitch;
++            vkPlanes[i].size     = meta.planes[i].size;
++        }
+ 
+-    (void)dupFd.release();
++        VkImageDrmFormatModifierExplicitCreateInfoEXT modCreateInfo = {};
++        modCreateInfo.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT;
++        modCreateInfo.drmFormatModifier           = meta.drmModifier;
++        modCreateInfo.drmFormatModifierPlaneCount = meta.planeCount;
++        modCreateInfo.pPlaneLayouts               = vkPlanes.data();
++
++        VkExternalMemoryImageCreateInfo extMemCreateInfo = {};
++        extMemCreateInfo.sType       = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
++        extMemCreateInfo.pNext       = &modCreateInfo;
++        extMemCreateInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++
++        ohos::OhosScopedFd dupFd = ohos::OhosScopedFd::DupCloexec(bh->fd);
++        ANGLE_VK_CHECK(context, dupFd.valid(), VK_ERROR_OUT_OF_HOST_MEMORY);
++
++        ANGLE_TRY(image->initExternal(
++            context, gl::TextureType::_2D, extents, formatID, formatID, 1, usage, createFlags,
++            vk::ImageAccess::ExternalPreInitialized, &extMemCreateInfo, gl::OwnerLevel(0), 1, 1,
++            mState.isRobustResourceInitEnabled(), mState.hasProtectedContent(),
++            vk::TileMemory::Prohibited, vk::YcbcrConversionDesc{}, nullptr,
++            vk::ImageFormatReinterpretability::None));
++
++        VkMemoryRequirements memReqs = {};
++        image->getImage().getMemoryRequirements(renderer->getDevice(), &memReqs);
++
++        VkImportMemoryFdInfoKHR importFdInfo = {};
++        importFdInfo.sType                   = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
++        importFdInfo.handleType              = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++        importFdInfo.fd                      = dupFd.get();
++
++        VkMemoryDedicatedAllocateInfo dedicatedInfo = {};
++        dedicatedInfo.sType                         = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
++        dedicatedInfo.pNext                         = &importFdInfo;
++        dedicatedInfo.image                         = image->getImage().getHandle();
++
++        const VkMemoryPropertyFlags memFlags =
++            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
++            (mState.hasProtectedContent() ? VK_MEMORY_PROPERTY_PROTECTED_BIT : 0);
++
++        bool fdConsumed = false;
++        angle::Result memResult = image->initExternalMemorySingleFd(
++            context, renderer->getMemoryProperties(), memReqs, &dedicatedInfo,
++            vk::kForeignDeviceQueueIndex, memFlags, &fdConsumed);
++        if (fdConsumed)
++        {
++            // Vulkan accepted FD ownership on vkAllocateMemory success; release RAII guard
++            // immediately even if bindMemory failed to prevent FD double-close.
++            (void)dupFd.release();
++        }
++        if (memResult != angle::Result::Continue)
++        {
++            image->releaseImage(renderer);
++            image->releaseStagedUpdates(renderer);
++            return memResult;
++        }
++    }
+ 
+     slotOut->nativeWindowBuffer = nwb;
+     slotOut->fdDev              = fdDev;
+@@ -515,12 +556,27 @@ angle::Result WindowSurfaceVkOhos::ensureBufferAcquired(vk::ErrorContext *contex
+ 
+     if (matchedIdx == kInvalidSlot)
+     {
++        // Import into a local candidate first so failures never leave an empty zombie slot in mSlots.
++        auto candidate = std::make_unique<BufferSlot>();
++        angle::Result impRes =
++            importSlotImage(context, nwb, bh, meta, fdDev, fdIno, candidate.get());
++        if (impRes != angle::Result::Continue)
++        {
++            releaseSlot(renderer, candidate.get());
++            if (ops->nwAbortBuffer)
++            {
++                (void)ops->nwAbortBuffer(mOhWindow, nwb);
++            }
++            return impRes;
++        }
++
+         // Replace stale entry for the same NWB pointer or evict oldest if cache is full.
+         for (size_t i = 0; i < mSlots.size(); ++i)
+         {
+             if (mSlots[i]->nativeWindowBuffer == nwb)
+             {
+                 releaseSlot(renderer, mSlots[i].get());
++                mSlots[i]  = std::move(candidate);
+                 matchedIdx = i;
+                 break;
+             }
+@@ -532,21 +588,9 @@ angle::Result WindowSurfaceVkOhos::ensureBufferAcquired(vk::ErrorContext *contex
+                 releaseSlot(renderer, mSlots[0].get());
+                 mSlots.erase(mSlots.begin());
+             }
+-            mSlots.emplace_back(std::make_unique<BufferSlot>());
++            mSlots.emplace_back(std::move(candidate));
+             matchedIdx = mSlots.size() - 1U;
+         }
+-
+-        angle::Result impRes =
+-            importSlotImage(context, nwb, bh, meta, fdDev, fdIno, mSlots[matchedIdx].get());
+-        if (impRes != angle::Result::Continue)
+-        {
+-            releaseSlot(renderer, mSlots[matchedIdx].get());
+-            if (ops->nwAbortBuffer)
+-            {
+-                (void)ops->nwAbortBuffer(mOhWindow, nwb);
+-            }
+-            return impRes;
+-        }
+     }
+ 
+     mWidth               = bh->width;
+@@ -654,18 +698,14 @@ angle::Result WindowSurfaceVkOhos::swapOhosImpl(ContextVk *contextVk,
+ 
+     // Flush staged updates and end any open render pass cleanly (allowing TBDR DONT_CARE
+     // store ops for invalidated transient/depth-stencil attachments).
++    // Do NOT record a transition to ImageAccess::ExternalPreInitialized (which maps to
++    // newLayout=VK_IMAGE_LAYOUT_UNDEFINED and violates VUID-VkImageMemoryBarrier-newLayout-01198):
++    // flushAndSubmitCommands() calls finalizeAllForeignImages() -> releaseToForeign(), which
++    // emits the spec-valid transition (current valid layout -> VK_IMAGE_LAYOUT_GENERAL,
++    // dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT) whenever the image was used on GPU.
+     ANGLE_TRY(image->flushAllStagedUpdates(contextVk));
+     ANGLE_TRY(contextVk->flushCommandsAndEndRenderPass(RenderPassClosureReason::SubmitCommands));
+ 
+-    // Transition color buffer to external pre-initialized access for DPU/consumer scanout.
+-    {
+-        vk::OutsideRenderPassCommandBufferHelper *cmdBufHelper = nullptr;
+-        ANGLE_TRY(contextVk->getOutsideRenderPassCommandBufferHelper({}, &cmdBufHelper));
+-        image->recordReadBarrier(contextVk, VK_IMAGE_ASPECT_COLOR_BIT,
+-                                 vk::ImageAccess::ExternalPreInitialized, cmdBufHelper);
+-        cmdBufHelper->retainImage(renderer, image);
+-    }
+-
+     // Export GPU release sync fd when VK_KHR_external_fence_fd is supported.
+     ohos::OhosScopedFd releaseFd(-1);
+     if (renderer->getFeatures().supportsExternalFenceFd.enabled)
+@@ -915,4 +955,73 @@ bool WindowSurfaceVkOhos::hasStagedUpdates() const
+            mSlots[mCurrentSlotIndex]->image->hasStagedUpdatesInAllocatedLevels();
+ }
+ 
++egl::Error WindowSurfaceVkOhos::lockSurface(const egl::ThreadSafeDisplay *display,
++                                            EGLint usageHint,
++                                            bool preservePixels,
++                                            uint8_t **bufferPtrOut,
++                                            EGLint *bufferPitchOut)
++{
++    ANGLE_UNUSED_VARIABLE(display);
++    ANGLE_UNUSED_VARIABLE(usageHint);
++    ANGLE_UNUSED_VARIABLE(preservePixels);
++    ANGLE_UNUSED_VARIABLE(bufferPtrOut);
++    ANGLE_UNUSED_VARIABLE(bufferPitchOut);
++    return egl::Error(EGL_BAD_ACCESS,
++                      "EGL_KHR_lock_surface3 is not supported on OHOS window surfaces.");
++}
++
++egl::Error WindowSurfaceVkOhos::unlockSurface(const egl::ThreadSafeDisplay *display,
++                                              bool preservePixels)
++{
++    ANGLE_UNUSED_VARIABLE(display);
++    ANGLE_UNUSED_VARIABLE(preservePixels);
++    return egl::Error(EGL_BAD_ACCESS,
++                      "EGL_KHR_lock_surface3 is not supported on OHOS window surfaces.");
++}
++
++egl::Error WindowSurfaceVkOhos::getCompressionRate(const egl::ThreadSafeDisplay *display,
++                                                   const gl::Context *context,
++                                                   EGLint *rate)
++{
++    ANGLE_UNUSED_VARIABLE(display);
++    ANGLE_UNUSED_VARIABLE(context);
++    if (!rate)
++    {
++        return egl::Error(EGL_BAD_PARAMETER, "Null compression rate output pointer.");
++    }
++    *rate = EGL_SURFACE_COMPRESSION_FIXED_RATE_NONE_EXT;
++    return egl::NoError();
++}
++
++egl::Error WindowSurfaceVkOhos::setAutoRefreshEnabled(bool enabled)
++{
++    return enabled ? egl::Error(EGL_BAD_MATCH, "Auto-refresh is not supported on OHOS surfaces.")
++                   : egl::NoError();
++}
++
++egl::Error WindowSurfaceVkOhos::setRenderBuffer(EGLint renderBuffer)
++{
++    if (renderBuffer != EGL_BACK_BUFFER)
++    {
++        return egl::Error(EGL_BAD_MATCH, "Single-buffered OHOS window surfaces are unsupported.");
++    }
++    return egl::NoError();
++}
++
++bool WindowSurfaceVkOhos::supportsSingleRenderBuffer() const
++{
++    return false;
++}
++
++void WindowSurfaceVkOhos::setTimestampsEnabled(bool enabled)
++{
++    ANGLE_UNUSED_VARIABLE(enabled);
++}
++
++egl::Error WindowSurfaceVkOhos::setPresentationTime(EGLnsecsANDROID time)
++{
++    ANGLE_UNUSED_VARIABLE(time);
++    return egl::NoError();
++}
++
+ }  // namespace rx
+diff --git a/src/libANGLE/renderer/vulkan/ohos/WindowSurfaceVkOhos.h b/src/libANGLE/renderer/vulkan/ohos/WindowSurfaceVkOhos.h
+index 3c347cb..c6b8d2a 100644
+--- a/src/libANGLE/renderer/vulkan/ohos/WindowSurfaceVkOhos.h
++++ b/src/libANGLE/renderer/vulkan/ohos/WindowSurfaceVkOhos.h
+@@ -67,6 +67,22 @@ class WindowSurfaceVkOhos : public WindowSurfaceVk
+     egl::Error getBufferAge(const gl::Context *context, EGLint *age) override;
+     bool hasStagedUpdates() const override;
+ 
++    // Safe overrides preventing WindowSurfaceVk base methods from indexing empty mSwapchainImages.
++    egl::Error lockSurface(const egl::ThreadSafeDisplay *display,
++                           EGLint usageHint,
++                           bool preservePixels,
++                           uint8_t **bufferPtrOut,
++                           EGLint *bufferPitchOut) override;
++    egl::Error unlockSurface(const egl::ThreadSafeDisplay *display, bool preservePixels) override;
++    egl::Error getCompressionRate(const egl::ThreadSafeDisplay *display,
++                                  const gl::Context *context,
++                                  EGLint *rate) override;
++    egl::Error setAutoRefreshEnabled(bool enabled) override;
++    egl::Error setRenderBuffer(EGLint renderBuffer) override;
++    bool supportsSingleRenderBuffer() const override;
++    void setTimestampsEnabled(bool enabled) override;
++    egl::Error setPresentationTime(EGLnsecsANDROID time) override;
++
+   protected:
+     angle::Result createSurfaceVk(vk::ErrorContext *context) override;
+     angle::Result getCurrentWindowSize(vk::ErrorContext *context,
+diff --git a/src/libANGLE/renderer/vulkan/vk_helpers.cpp b/src/libANGLE/renderer/vulkan/vk_helpers.cpp
+index 6761490..3723005 100644
+--- a/src/libANGLE/renderer/vulkan/vk_helpers.cpp
++++ b/src/libANGLE/renderer/vulkan/vk_helpers.cpp
+@@ -6916,6 +6916,43 @@ angle::Result ImageHelper::initExternalMemory(ErrorContext *context,
+     return angle::Result::Continue;
+ }
+ 
++angle::Result ImageHelper::initExternalMemorySingleFd(ErrorContext *context,
++                                                      const MemoryProperties &memoryProperties,
++                                                      const VkMemoryRequirements &memoryRequirements,
++                                                      const void *extraAllocationInfo,
++                                                      DeviceQueueIndex currentDeviceQueueIndex,
++                                                      VkMemoryPropertyFlags flags,
++                                                      bool *fdConsumedOut)
++{
++    ANGLE_UNUSED_VARIABLE(memoryProperties);
++    mAllocationSize       = memoryRequirements.size;
++    mMemoryAllocationType = MemoryAllocationType::ImageExternal;
++
++    VkResult res = AllocateImageMemoryWithRequirementsExactOwnership(
++        context, mMemoryAllocationType, flags, memoryRequirements, extraAllocationInfo, &mImage,
++        &mMemoryTypeIndex, &mDeviceMemory, fdConsumedOut);
++    if (res != VK_SUCCESS)
++    {
++        ANGLE_VK_TRY(context, res);
++    }
++
++    mCurrentDeviceQueueIndex = currentDeviceQueueIndex;
++    mIsReleasedToExternal    = false;
++    mIsForeignImage          = currentDeviceQueueIndex == kForeignDeviceQueueIndex;
++
++    return angle::Result::Continue;
++}
++
++void ImageHelper::initExternallyBoundMemory(VkDeviceSize allocationSize,
++                                            DeviceQueueIndex currentDeviceQueueIndex)
++{
++    mAllocationSize          = allocationSize;
++    mMemoryAllocationType    = MemoryAllocationType::ImageExternal;
++    mCurrentDeviceQueueIndex = currentDeviceQueueIndex;
++    mIsReleasedToExternal    = false;
++    mIsForeignImage          = currentDeviceQueueIndex == kForeignDeviceQueueIndex;
++}
++
+ angle::Result ImageHelper::fallbackFromTileMemory(ContextVk *contextVk)
+ {
+     ASSERT(mUseTileMemory);
+diff --git a/src/libANGLE/renderer/vulkan/vk_helpers.h b/src/libANGLE/renderer/vulkan/vk_helpers.h
+index 01ef2e0..8b1ea2c 100644
+--- a/src/libANGLE/renderer/vulkan/vk_helpers.h
++++ b/src/libANGLE/renderer/vulkan/vk_helpers.h
+@@ -2433,6 +2433,15 @@ class ImageHelper final : public Resource, public angle::Subject
+                                      angle::Span<const void *const> extraAllocationInfo,
+                                      DeviceQueueIndex currentDeviceQueueIndex,
+                                      VkMemoryPropertyFlags flags);
++    angle::Result initExternalMemorySingleFd(ErrorContext *context,
++                                             const MemoryProperties &memoryProperties,
++                                             const VkMemoryRequirements &memoryRequirements,
++                                             const void *extraAllocationInfo,
++                                             DeviceQueueIndex currentDeviceQueueIndex,
++                                             VkMemoryPropertyFlags flags,
++                                             bool *fdConsumedOut);
++    void initExternallyBoundMemory(VkDeviceSize allocationSize,
++                                   DeviceQueueIndex currentDeviceQueueIndex);
+ 
+     static constexpr VkImageUsageFlags kDefaultImageViewUsageFlags = 0;
+     angle::Result initLayerImageView(ContextVk *contextVk,
+diff --git a/src/libANGLE/renderer/vulkan/vk_renderer.cpp b/src/libANGLE/renderer/vulkan/vk_renderer.cpp
+index b7df6b6..23e0a97 100644
+--- a/src/libANGLE/renderer/vulkan/vk_renderer.cpp
++++ b/src/libANGLE/renderer/vulkan/vk_renderer.cpp
+@@ -40,6 +40,9 @@
+ #include "libANGLE/renderer/vulkan/vk_caps_utils.h"
+ #include "libANGLE/renderer/vulkan/vk_format_utils.h"
+ #include "libANGLE/renderer/vulkan/vk_resource.h"
++#if defined(ANGLE_USE_OHOS)
++#    include "libANGLE/renderer/vulkan/ohos/OhosDjmdUtils.h"
++#endif
+ #include "libANGLE/trace.h"
+ #include "platform/PlatformMethods.h"
+ #include "vulkan/vulkan_core.h"
+@@ -4226,6 +4229,13 @@ void Renderer::enableDeviceExtensionsNotPromoted(const vk::ExtensionNameList &de
+         mEnabledDeviceExtensions.push_back(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+     }
+ 
++#if defined(ANGLE_USE_OHOS)
++    if (mSupportsOhosNativeBuffer)
++    {
++        mEnabledDeviceExtensions.push_back(ohos::kVkOhosNativeBufferExtensionName);
++    }
++#endif
++
+     if (mFeatures.supportsExternalMemoryHost.enabled)
+     {
+         mEnabledDeviceExtensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+@@ -5956,9 +5966,8 @@ void Renderer::initFeatures(const vk::ExtensionNameList &deviceExtensionNames,
+     // compression (but these formats are not renderable), and the benefits of host image copy
+     // outweigh framebuffer compression on sampled textures on the following GPUs:
+     //
+-    // - ARM (guard PanVK so host image copy is only forced when driver exposes the extension)
+-    ANGLE_FEATURE_CONDITION(&mFeatures, forceHostImageCopyForLuma,
+-                            isARM && (!isMesaPanVK || mFeatures.supportsHostImageCopy.enabled));
++    // - ARM (PanVK is reconciled at end of initFeatures after supportsHostImageCopy is populated)
++    ANGLE_FEATURE_CONDITION(&mFeatures, forceHostImageCopyForLuma, isARM && !isMesaPanVK);
+ 
+     // VK_EXT_pipeline_creation_feedback is promoted to core in Vulkan 1.3.
+     ANGLE_FEATURE_CONDITION(
+@@ -6294,6 +6303,11 @@ void Renderer::initFeatures(const vk::ExtensionNameList &deviceExtensionNames,
+         &mFeatures, supportsImageDrmFormatModifier,
+         ExtensionFound(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME, deviceExtensionNames));
+ 
++#if defined(ANGLE_USE_OHOS)
++    mSupportsOhosNativeBuffer =
++        ExtensionFound(ohos::kVkOhosNativeBufferExtensionName, deviceExtensionNames);
++#endif
++
+     ANGLE_FEATURE_CONDITION(&mFeatures, enablePrecisionQualifiers, true);
+ 
+     // http://anglebug.com/42265957
+@@ -7556,6 +7570,55 @@ void Renderer::initFeatures(const vk::ExtensionNameList &deviceExtensionNames,
+     // Precompute the vertex pre-rotation swap + flip into a driver uniform to reduce additional
+     // instructions executed per vertex
+     ANGLE_FEATURE_CONDITION(&mFeatures, preferPrecomputedVertexTransform, isQualcommProprietary);
++
++#if defined(ANGLE_USE_OHOS)
++    // Reconcile PanVK / Mali-G925 TBDR policy after all dependent features (including
++    // supportsHostImageCopy, supportsRasterizationOrderAttachmentAccess, and GS/TS/XFB) are ready.
++    if (isMesaPanVK)
++    {
++        ohos::PanVkFeatureInputs panvkInputs{};
++        panvkInputs.isArmVendor                           = isARM;
++        panvkInputs.isMesaPanVk                           = isMesaPanVK;
++        panvkInputs.supportsRasterizationOrderColorAccess =
++            mFeatures.supportsRasterizationOrderAttachmentAccess.enabled;
++        panvkInputs.supportsRasterizationOrderDepthStencil =
++            mRasterizationOrderAttachmentAccessFeatures.rasterizationOrderDepthAttachmentAccess ==
++            VK_TRUE;
++        panvkInputs.supportsFragmentShaderInterlock =
++            mFeatures.supportsFragmentShaderPixelInterlock.enabled;
++        panvkInputs.supportsDynamicRendering = mFeatures.preferDynamicRendering.enabled;
++        panvkInputs.supportsDynamicRenderingLocalRead =
++            mFeatures.supportsDynamicRenderingLocalRead.enabled;
++        panvkInputs.supportsLoadStoreOpNone = mFeatures.supportsRenderPassLoadStoreOpNone.enabled;
++        panvkInputs.supportsExternalMemoryDmaBuf =
++            mFeatures.supportsExternalMemoryDmaBuf.enabled;
++        panvkInputs.supportsImageDrmFormatModifier =
++            mFeatures.supportsImageDrmFormatModifier.enabled;
++        panvkInputs.supportsOhosNativeBuffer    = mSupportsOhosNativeBuffer;
++        panvkInputs.supportsExternalSemaphoreFd = mFeatures.supportsExternalSemaphoreFd.enabled;
++        panvkInputs.supportsExternalFenceFd     = mFeatures.supportsExternalFenceFd.enabled;
++        panvkInputs.supportsHostImageCopy       = mFeatures.supportsHostImageCopy.enabled;
++        panvkInputs.supportsGeometryShader = (mPhysicalDeviceFeatures.geometryShader == VK_TRUE);
++        panvkInputs.supportsTessellationShader =
++            (mPhysicalDeviceFeatures.tessellationShader == VK_TRUE);
++        panvkInputs.supportsTransformFeedbackExtension =
++            mFeatures.supportsTransformFeedbackExtension.enabled;
++        panvkInputs.supportsPrimitivesGeneratedQueryOrPipelineStats =
++            mFeatures.supportsPrimitivesGeneratedQuery.enabled ||
++            mFeatures.allowPipelineStatisticsForPrimitivesGeneratedQuery.enabled;
++        panvkInputs.exposeES32Override =
++            mFeatures.exposeNonConformantExtensionsAndVersions.enabled;
++
++        const ohos::PanVkFeatureDecisions panvkPolicy =
++            ohos::EvaluatePanVkMaliG925Policy(panvkInputs);
++        ANGLE_FEATURE_CONDITION(&mFeatures, forceHostImageCopyForLuma,
++                                isARM && !panvkPolicy.disableForceHostImageCopyForLuma);
++        if (panvkPolicy.disablePreferMsrtssFlagByDefault)
++        {
++            ANGLE_FEATURE_CONDITION(&mFeatures, preferMSRTSSFlagByDefault, false);
++        }
++    }
++#endif
+ }
+ 
+ // !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+diff --git a/src/libANGLE/renderer/vulkan/vk_renderer.h b/src/libANGLE/renderer/vulkan/vk_renderer.h
+index c05427f..0785b61 100644
+--- a/src/libANGLE/renderer/vulkan/vk_renderer.h
++++ b/src/libANGLE/renderer/vulkan/vk_renderer.h
+@@ -613,6 +613,8 @@ class Renderer : angle::NonCopyable
+         return mEnabledDeviceExtensions;
+     }
+ 
++    bool supportsOhosNativeBuffer() const { return mSupportsOhosNativeBuffer; }
++
+     VkDeviceSize getPreferredInitialBufferBlockSize(uint32_t memoryTypeIndex) const;
+     VkDeviceSize getPreferredInitialImageBlockSize(uint32_t memoryTypeIndex) const;
+     VkDeviceSize getPreferredLargeBufferBlockSize(uint32_t memoryTypeIndex) const;
+@@ -1194,6 +1196,7 @@ class Renderer : angle::NonCopyable
+     VulkanLayerVector mEnabledInstanceLayerNames;
+     vk::ExtensionNameList mEnabledInstanceExtensions;
+     vk::ExtensionNameList mEnabledDeviceExtensions;
++    bool mSupportsOhosNativeBuffer = false;
+ 
+     // Memory tracker for allocations and deallocations.
+     MemoryAllocationTracker mMemoryAllocationTracker;
+diff --git a/src/libANGLE/renderer/vulkan/vk_utils.cpp b/src/libANGLE/renderer/vulkan/vk_utils.cpp
+index 5b4dcb8..f22955c 100644
+--- a/src/libANGLE/renderer/vulkan/vk_utils.cpp
++++ b/src/libANGLE/renderer/vulkan/vk_utils.cpp
+@@ -698,6 +698,53 @@ VkResult AllocateImageMemoryWithRequirements(ErrorContext *context,
+                                       deviceMemoryOut);
+ }
+ 
++VkResult AllocateImageMemoryWithRequirementsExactOwnership(
++    ErrorContext *context,
++    vk::MemoryAllocationType memoryAllocationType,
++    VkMemoryPropertyFlags memoryPropertyFlags,
++    const VkMemoryRequirements &memoryRequirements,
++    const void *extraAllocationInfo,
++    Image *image,
++    uint32_t *memoryTypeIndexOut,
++    DeviceMemory *deviceMemoryOut,
++    bool *memoryAllocatedOut)
++{
++    if (memoryAllocatedOut)
++    {
++        *memoryAllocatedOut = false;
++    }
++
++    const vk::MemoryProperties &memoryProperties = context->getRenderer()->getMemoryProperties();
++    VkMemoryPropertyFlags memoryPropertyFlagsOut = 0;
++
++    VkResult allocResult = FindAndAllocateCompatibleMemory(
++        context, memoryAllocationType, memoryProperties, memoryPropertyFlags,
++        &memoryPropertyFlagsOut, memoryRequirements, extraAllocationInfo, memoryTypeIndexOut,
++        deviceMemoryOut);
++    if (allocResult != VK_SUCCESS)
++    {
++        return allocResult;
++    }
++
++    // Per VK_KHR_external_memory_fd, vkAllocateMemory success transfers FD ownership to Vulkan
++    // immediately before vkBindImageMemory runs.
++    if (memoryAllocatedOut)
++    {
++        *memoryAllocatedOut = true;
++    }
++
++    VkResult bindResult = image->bindMemory(context->getDevice(), *deviceMemoryOut);
++    if (bindResult != VK_SUCCESS)
++    {
++        context->getRenderer()->onMemoryDealloc(memoryAllocationType, memoryRequirements.size,
++                                                *memoryTypeIndexOut, deviceMemoryOut->getHandle());
++        deviceMemoryOut->destroy(context->getDevice());
++        return bindResult;
++    }
++
++    return VK_SUCCESS;
++}
++
+ VkResult AllocateImageMemoryFromTileHeap(ErrorContext *context,
+                                          MemoryAllocationType memoryAllocationType,
+                                          VkMemoryPropertyFlags requestedMemoryPropertyFlags,
+diff --git a/src/libANGLE/renderer/vulkan/vk_utils.h b/src/libANGLE/renderer/vulkan/vk_utils.h
+index 0c527c9..d4beb45 100644
+--- a/src/libANGLE/renderer/vulkan/vk_utils.h
++++ b/src/libANGLE/renderer/vulkan/vk_utils.h
+@@ -654,6 +654,17 @@ VkResult AllocateImageMemoryWithRequirements(ErrorContext *context,
+                                              uint32_t *memoryTypeIndexOut,
+                                              DeviceMemory *deviceMemoryOut);
+ 
++VkResult AllocateImageMemoryWithRequirementsExactOwnership(
++    ErrorContext *context,
++    vk::MemoryAllocationType memoryAllocationType,
++    VkMemoryPropertyFlags memoryPropertyFlags,
++    const VkMemoryRequirements &memoryRequirements,
++    const void *extraAllocationInfo,
++    Image *image,
++    uint32_t *memoryTypeIndexOut,
++    DeviceMemory *deviceMemoryOut,
++    bool *memoryAllocatedOut);
++
+ VkResult AllocateImageMemoryFromTileHeap(ErrorContext *context,
+                                          MemoryAllocationType memoryAllocationType,
+                                          VkMemoryPropertyFlags requestedMemoryPropertyFlags,

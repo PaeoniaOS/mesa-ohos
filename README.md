@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="https://github.com/PaeoniaOS/mesa-ohos/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/PaeoniaOS/mesa-ohos/actions/workflows/ci.yml/badge.svg" /></a>
-  <img alt="Status: RFC / Directory Scaffold" src="https://img.shields.io/badge/Status-RFC%20%2F%20Directory%20Scaffold-D97706" />
+  <img alt="Status: Active (Offline Verified)" src="https://img.shields.io/badge/Status-Active%20(Offline%20Verified)-23644C" />
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-23644C" /></a>
   <a href="https://paeoniaos.com/architecture/graphics-and-sidecar"><img alt="Docs" src="https://img.shields.io/badge/Docs-paeoniaos.com-D62846" /></a>
 </p>
@@ -24,12 +24,11 @@
   <a href="https://github.com/PaeoniaOS-Devices">PaeoniaOS-Devices</a>
 </p>
 
-> [!IMPORTANT]
-> **Status: RFC / Directory Scaffold (No Source Code Yet).**
-> This repository currently defines the planned directory boundaries and RFC documentation only. It contains **no compilable Mesa patches, build scripts, or Vulkan ICD JSON files yet**, and current CI runs documentation and repository hygiene checks only (zero code compilation).
-
 > [!NOTE]
-> PaeoniaOS is **not a standalone operating system** or distribution. Once code lands, this repository will hold `MIT`-licensed patches, Meson/GN build recipes, and text manifests only (zero binaries) for **Route A (Pure OSS)** graphics and Mesa fallback. See [`PaeoniaOS/.github/LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md).
+> PaeoniaOS is **not a standalone operating system** or distribution. This repository ships **pure-text UTF-8 assets only** (zero binaries): sanitized OpenHarmony WSI contracts and patches, Mesa 27.0 PanVK and ANGLE-on-PanVK build recipes, parameterized Meson cross-file templates, Khronos Vulkan ICD JSON manifests, and offline verification tests for **Route A (Pure OSS)** graphics. See [`NOTICE`](NOTICE) and [`PaeoniaOS/.github/LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md).
+
+> [!IMPORTANT]
+> **Verification boundary.** CI runs repository hygiene, DCO 1.1, SPDX header checks, ICD JSON and recipe schema validation, unified-diff patch-series checks, cross-file rendering smoke tests, and unit tests under `python3 -O -B`. **Full Mesa 3D / ANGLE compilation and GPU hardware rendering are not executed in CI** and require supplying external upstream checkouts plus an OpenHarmony NDK/musl toolchain.
 
 ## Role in the Core Runtime Stack
 
@@ -41,41 +40,61 @@
   </picture>
 </p>
 
-## Directory Layout & Driver Tracks
+## Directory Layout & Status
 
-| Directory | Scope |
-| :--- | :--- |
-| [`wsi-ohos/`](wsi-ohos/) | OpenHarmony NativeWindow and DRM-KMS WSI patches for Mesa EGL and Vulkan, shared across all GPU tracks. |
-| [`turnip/`](turnip/) | Qualcomm Adreno recipes covering `Turnip` Vulkan and `Freedreno FD5xx`. |
-| [`panvk/`](panvk/) | ARM Mali `Panfrost` and `PanVK` recipes with OpenHarmony build patches. |
-| [`venus/`](venus/) | VirtIO-GPU `Venus` and `Zink` recipes, paired with experimental Imagination `PowerVR` Vulkan work. |
-| [`icd/`](icd/) | Pure-text Vulkan ICD JSON manifests and EGL vendor loader templates. |
-| [`scripts/`](scripts/) | Meson cross-files, patch-apply helpers, and offline verification scripts. |
+| Directory | Status | Scope |
+| :--- | :--- | :--- |
+| [`wsi-ohos/`](wsi-ohos/) | Active | OpenHarmony NativeWindow / BufferHandle ABI contract, `vulkan_ohos_ext_contract.h`, AFBC/sync fence notes, and cross-stack patch index. |
+| [`panvk/`](panvk/) | Tested (offline) | Mesa 27.0 PanVK recipe, `mr1..mr4` upstream-clean `MIT` patches, isolated local kbase+OHOS backend patch, and nested [`angle-on-panvk/`](panvk/angle-on-panvk/) (`BSD-3-Clause`). |
+| [`turnip/`](turnip/) | Experimental | Qualcomm Adreno `Turnip` / `Freedreno FD5xx` Meson options and `recipe.json` template (no unverified patches). |
+| [`venus/`](venus/) | Experimental | VirtIO-GPU `Venus` / `Zink` Meson options and `recipe.json` template, plus `PowerVR` notes (no unverified patches). |
+| [`icd/`](icd/) | Active | Khronos Vulkan ICD JSON templates (`panfrost`, `freedreno`, `lvp`), `icd.schema.json`, and GLVND EGL vendor config. |
+| [`scripts/`](scripts/) | Active | Parameterized Meson cross-file templates (`cross/*.ini`), `render_cross_file.py`, `apply_patches.py`, and `verify_mesa_ohos.py`. |
+| [`tests/`](tests/) | Active | PEP 420 unit and negative boundary test suite (`test_mesa_ohos.py`). |
 
-<details>
-<summary>Target chipset &amp; GPU coverage</summary>
+## Quick Start (Offline Verification & Cross-File Rendering)
 
-- **Qualcomm Adreno (`turnip/`)**: `Turnip` Vulkan for `SM8250` / `SM8550` / `SM8850` and `Freedreno FD5xx` for `SDM660` (Adreno 512).
-- **Arm Mali / Immortalis (`panvk/`)**: `Panfrost` / `PanVK` fallback and pure-OSS bring-up across Mali and Immortalis SoCs.
-- **VirtIO &amp; PowerVR (`venus/`)**: `Venus` / `Zink` virtualization and experimental Imagination `PowerVR` (`pvr` + Zink, such as Apple A9 `S8000` / `S8003`).
-- Silicon-specific wrappers stay in `PaeoniaOS-Devices/*-bsp`, while shared WSI and Mesa build patches are maintained here to prevent duplicate forks.
+```bash
+# 1. Verify repository integrity, schemas, patches, SPDX headers, and hygiene
+python3 -O -B scripts/verify_mesa_ohos.py --root .
 
-</details>
+# 2. Dry-run validate a patch series (add --target-dir /path/to/mesa to run git apply --check)
+python3 -O -B scripts/apply_patches.py --series panvk/patches/series --dry-run
+
+# 3. Render a parameterized Meson cross-file template
+python3 -O -B scripts/render_cross_file.py \
+  --template scripts/cross/aarch64-linux-ohos-ndk.ini \
+  --set OHOS_NDK_ROOT=/opt/ohos-ndk \
+  --set LLVM_BIN=/opt/ohos-ndk/llvm/bin \
+  --set OHOS_SYSROOT=/opt/ohos-ndk/sysroot \
+  --set MESA_SRC=/opt/src/mesa \
+  --set BUILD_DIR=/opt/build/mesa \
+  --set WORKSPACE_MAP_ROOT=/opt \
+  --output /opt/build/cross-ohos.ini
+
+# 4. Run offline unit & negative boundary tests
+python3 -O -B -m unittest discover -s tests -v
+```
+
+## Multi-License Notice
+
+- Primary license: **[`MIT`](LICENSE)** (`LICENSES/MIT.txt`), covering all scripts, cross-file templates, recipes, ICD manifests, `wsi-ohos/`, and `panvk/patches/mr1..mr4`.
+- `panvk/angle-on-panvk/patches/`: **[`BSD-3-Clause`](LICENSES/BSD-3-Clause.txt)** (matches upstream ANGLE; permissive and `MIT`-compatible).
+- `include/drm-uapi/mali_kbase_ioctl.h` inside `panvk/patches/local/0001-panvk-kbase-ohos-backend.patch`: **[`GPL-2.0 WITH Linux-syscall-note`](LICENSES/GPL-2.0-WITH-Linux-syscall-note.txt)** (standard Linux kernel userspace API header exemption).
+- Full attribution details are recorded in [`NOTICE`](NOTICE).
 
 ## References & Credits
 
 - [Mesa 3D Portal](https://www.mesa3d.org/) & [Mesa 3D GitLab](https://gitlab.freedesktop.org/mesa/mesa) (`MIT`)
-- [Mesa Freedreno / Turnip Docs](https://docs.mesa3d.org/drivers/freedreno.html) (`MIT`)
-- [Mesa Panfrost / PanVK Docs](https://docs.mesa3d.org/drivers/panfrost.html) (`MIT`)
-- [Mesa PowerVR Docs](https://docs.mesa3d.org/drivers/powervr.html) (`MIT`)
-- [Mesa Venus Docs](https://docs.mesa3d.org/drivers/venus.html), [Mesa Zink Docs](https://docs.mesa3d.org/drivers/zink.html), & [`virglrenderer`](https://gitlab.freedesktop.org/virgl/virglrenderer) (`MIT`)
+- [ANGLE Project](https://chromium.googlesource.com/angle/angle) (`BSD-3-Clause`)
+- [Mesa Freedreno / Turnip Docs](https://docs.mesa3d.org/drivers/freedreno.html) & [Panfrost / PanVK Docs](https://docs.mesa3d.org/drivers/panfrost.html) (`MIT`)
+- [Mesa PowerVR Docs](https://docs.mesa3d.org/drivers/powervr.html), [Venus Docs](https://docs.mesa3d.org/drivers/venus.html), & [Zink Docs](https://docs.mesa3d.org/drivers/zink.html) (`MIT`)
 - [Khronos Vulkan](https://www.vulkan.org/), [Linux DRM/KMS Docs](https://docs.kernel.org/gpu/index.html), & [OpenHarmony](https://www.openharmony.cn/)
-- Full upstream reference catalog: [paeoniaos.com/community/references](https://paeoniaos.com/community/references)
 
-## Workflow & License
+## Workflow
 
 > [!TIP]
-> Open a [Shared Module RFC](https://github.com/PaeoniaOS/.github/issues/new?template=shared_module_rfc.yml) before adding a new cross-silicon GPU driver track.
+> Open a [Shared Module RFC](https://github.com/PaeoniaOS/.github/issues/new?template=shared_module_rfc.yml) before adding a new top-level cross-silicon GPU driver track.
 
 - Commits require DCO 1.1 sign-off (`git commit -s`) with original Git authorship preserved.
-- Licensed under [MIT](LICENSE), compatible with upstream Mesa 3D. Independent open-source project, unaffiliated with any silicon or device vendor.
+- Independent open-source project, unaffiliated with any silicon or device vendor.

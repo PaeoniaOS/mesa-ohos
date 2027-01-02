@@ -1,0 +1,489 @@
+From 57ee857480da3cec7f96156f846c0e7002398fee Mon Sep 17 00:00:00 2001
+From: Panfrost Contributors <panfrost-dev@example.invalid>
+Date: Thu, 24 Dec 2026 15:41:25 +0800
+Subject: [PATCH] panvk/v13: enable default HSR prepass with safety fixes,
+ fail-closed RUN_IDVS2 DVS, tiler heap sizing, and VRS flags2
+
+For 5th Gen Mali (arch >= 13):
+- Enable HSR prepass by default (with PANVK_DEBUG=no_hsr_prepass escape hatch),
+  fix z_write_or_stencil read-before-write ordering before hsr_can_be_culled,
+  exclude destination-reading logicOp and color rasterization-order attachment
+  access from hsr_can_cull, wire missing dcd2_dirty bits, and add unit tests.
+- Select RUN_IDVS2 deferred vertex shading only when dev->csf.dvs_buf_ready is
+  true (fail-closed to EARLY unless a valid CSG_DVS_BUF is configured), no
+  global side effects, no GS/Tess, non-multiview, and FS present (with
+  PANVK_DEBUG=no_dvs override), preserving full 64 KiB TILER_CONTEXT.geometry_buffer.
+- Align v13 default CSF tiler heap limits to 2 MiB chunks, 2 initial chunks,
+  and 552 max chunks.
+- Pack v13 PRIMITIVE_FLAGS_2 VRS draw rate and combiner state from dynamic
+  FSR state (VK_KHR_fragment_shading_rate remains unexposed until attachment,
+  per-primitive shading rate, and barrier support are complete).
+
+Signed-off-by: Panfrost Contributors <panfrost-dev@example.invalid>
+License: MIT
+---
+ src/panfrost/lib/pan_hsr.h                  |  58 ++++++++
+ src/panfrost/lib/tests/test-layout.cpp      |  37 +++++
+ src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c | 147 ++++++++++++++++----
+ src/panfrost/vulkan/panvk_device.h          |   1 +
+ src/panfrost/vulkan/panvk_instance.c        |   2 +
+ src/panfrost/vulkan/panvk_instance.h        |   2 +
+ src/panfrost/vulkan/panvk_physical_device.c |   9 +-
+ src/panfrost/vulkan/panvk_vX_blend.c        |   8 +-
+ 8 files changed, 232 insertions(+), 32 deletions(-)
+ create mode 100644 src/panfrost/lib/pan_hsr.h
+
+diff --git a/src/panfrost/lib/pan_hsr.h b/src/panfrost/lib/pan_hsr.h
+new file mode 100644
+index 0000000..b8c692f
+--- /dev/null
++++ b/src/panfrost/lib/pan_hsr.h
+@@ -0,0 +1,58 @@
++/*
++ * Copyright © 2026 Panfrost Contributors
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef PAN_HSR_H
++#define PAN_HSR_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "util/blend.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++static inline bool
++pan_logic_op_reads_dest(enum pipe_logicop op)
++{
++   switch (op) {
++   case PIPE_LOGICOP_CLEAR:
++   case PIPE_LOGICOP_SET:
++   case PIPE_LOGICOP_COPY:
++   case PIPE_LOGICOP_COPY_INVERTED:
++      return false;
++   default:
++      return true;
++   }
++}
++
++static inline bool
++pan_hsr_can_cull(bool fs_ld_tile, uint32_t rt_written, uint32_t rt_read,
++                 bool any_dest_read, bool logic_op_reads_dest, bool roa_color,
++                 bool shader_modifies_coverage, bool depth_test_enable)
++{
++   return !fs_ld_tile && rt_written != 0 && !(rt_read & rt_written) &&
++          !any_dest_read && !logic_op_reads_dest && !roa_color &&
++          !shader_modifies_coverage && depth_test_enable;
++}
++
++static inline bool
++pan_hsr_can_be_culled(bool sidefx, bool wait_or_tile_access_before_atest_zsemit,
++                      bool rasterizer_coverage_read, bool ld_tile,
++                      bool centroid_interpolation,
++                      bool shader_modifies_coverage, bool z_write_or_stencil,
++                      bool late_zs)
++{
++   return !sidefx && !wait_or_tile_access_before_atest_zsemit &&
++          !rasterizer_coverage_read && !ld_tile && !centroid_interpolation &&
++          (!shader_modifies_coverage || !z_write_or_stencil || late_zs);
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* PAN_HSR_H */
+diff --git a/src/panfrost/lib/tests/test-layout.cpp b/src/panfrost/lib/tests/test-layout.cpp
+index fd1f83e..9bdb107 100644
+--- a/src/panfrost/lib/tests/test-layout.cpp
++++ b/src/panfrost/lib/tests/test-layout.cpp
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "pan_afbc.h"
++#include "pan_hsr.h"
+ #include "pan_afrc.h"
+ #include "pan_format.h"
+ #include "pan_image.h"
+@@ -1265,3 +1266,39 @@ TEST(AFBCLayout, OptionalHeaderAlign4K)
+    struct pan_image_layout l_bad = {};
+    EXPECT_FALSE(layout_init(13, &p, 0, &c_bad, &l_bad));
+ }
++
++TEST(HSRPrepass, CullAndCulledSafety)
++{
++   /* Safe opaque draw with depth test enabled can cull. */
++   EXPECT_TRUE(pan_hsr_can_cull(false, 0x1, 0x0, false, false, false, false, true));
++   /* Depth test disabled or coverage modification cannot cull. */
++   EXPECT_FALSE(pan_hsr_can_cull(false, 0x1, 0x0, false, false, false, false, false));
++   EXPECT_FALSE(pan_hsr_can_cull(false, 0x1, 0x0, false, false, false, true, true));
++   /* Color rasterization-order attachment access must not cull. */
++   EXPECT_FALSE(pan_hsr_can_cull(false, 0x1, 0x0, false, false, true, false, true));
++   /* Destination-reading logicOp (XOR/AND/OR/INVERT/NOOP) must not cull. */
++   EXPECT_TRUE(pan_logic_op_reads_dest(PIPE_LOGICOP_XOR));
++   EXPECT_TRUE(pan_logic_op_reads_dest(PIPE_LOGICOP_AND));
++   EXPECT_TRUE(pan_logic_op_reads_dest(PIPE_LOGICOP_OR));
++   EXPECT_TRUE(pan_logic_op_reads_dest(PIPE_LOGICOP_INVERT));
++   EXPECT_TRUE(pan_logic_op_reads_dest(PIPE_LOGICOP_NOOP));
++   EXPECT_FALSE(pan_logic_op_reads_dest(PIPE_LOGICOP_CLEAR));
++   EXPECT_FALSE(pan_logic_op_reads_dest(PIPE_LOGICOP_SET));
++   EXPECT_FALSE(pan_logic_op_reads_dest(PIPE_LOGICOP_COPY));
++   EXPECT_FALSE(pan_logic_op_reads_dest(PIPE_LOGICOP_COPY_INVERTED));
++   EXPECT_FALSE(pan_hsr_can_cull(false, 0x1, 0x0, false,
++                                 pan_logic_op_reads_dest(PIPE_LOGICOP_XOR),
++                                 false, false, true));
++   EXPECT_TRUE(pan_hsr_can_cull(false, 0x1, 0x0, false,
++                                pan_logic_op_reads_dest(PIPE_LOGICOP_COPY),
++                                false, false, true));
++
++   /* Regression for z_write_or_stencil read-before-write bug:
++    * shader_modifies_coverage && z_write_or_stencil && !late_zs MUST NOT be culled. */
++   EXPECT_FALSE(pan_hsr_can_be_culled(false, false, false, false, false,
++                                      true, true, false));
++   EXPECT_TRUE(pan_hsr_can_be_culled(false, false, false, false, false,
++                                     true, true, true));
++   EXPECT_TRUE(pan_hsr_can_be_culled(false, false, false, false, false,
++                                     true, false, false));
++}
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 823b37d..aefbebf 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -38,6 +38,7 @@
+ 
+ #include "pan_desc.h"
+ #include "pan_earlyzs.h"
++#include "pan_hsr.h"
+ #include "pan_encoder.h"
+ #include "pan_format.h"
+ #include "pan_jc.h"
+@@ -47,6 +48,7 @@
+ 
+ #include "util/bitscan.h"
+ #include "vk_android.h"
++#include "vk_blend.h"
+ #include "vk_format.h"
+ #include "vk_meta.h"
+ #include "vk_pipeline_layout.h"
+@@ -2035,7 +2037,7 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
+       .sample_pos_array_pointer = dev->sample_positions->addr.dev +
+          pan_sample_positions_offset(pan_sample_pattern(sample_count)),
+       .provoking_vertex_first = get_first_provoking_vertex(cmdbuf),
+-      .allow_hsr_prepass = PAN_ARCH >= 13 && PANVK_DEBUG(HSR_PREPASS),
++      .allow_hsr_prepass = PAN_ARCH >= 13 && !PANVK_DEBUG(NO_HSR_PREPASS),
+       .tiler_ctx = &tiler_ctx,
+    };
+ 
+@@ -2861,24 +2863,39 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
+ #endif
+ #if PAN_ARCH >= 13
+       if (fs) {
+-         /* HSR can cull */
+-         cfg.hsr_can_cull = !fs->info.fs.hsr.ld_tile && out->rt_written &&
+-                              !(out->rt_read & out->rt_written) &&
+-                              !cmdbuf->state.gfx.cb.info.any_dest_read;
++         /* Whether depth is written or stencil is used: must be computed
++          * before hsr_can_be_culled consumes it. */
++         const struct vk_depth_stencil_state *ds =
++            &cmdbuf->vk.dynamic_graphics_state.ds;
++         cfg.z_write_or_stencil =
++            writes_z || (has_stencil_att(cmdbuf) && ds->stencil.test_enable);
++
++         bool roa_color =
++            cmdbuf->vk.dynamic_graphics_state.rasterization_order_access &
++            VK_IMAGE_ASPECT_COLOR_BIT;
++         bool logic_op_reads_dest =
++            dyns->cb.logic_op_enable &&
++            pan_logic_op_reads_dest(vk_logic_op_to_pipe(dyns->cb.logic_op));
++
++         /* HSR can cull: restrict to safe opaque draws (depth test enabled,
++          * no discard / alpha-to-coverage / coverage write / dest read /
++          * destination-reading logicOp / color ROA). */
++         cfg.hsr_can_cull = pan_hsr_can_cull(
++            fs->info.fs.hsr.ld_tile, out->rt_written, out->rt_read,
++            cmdbuf->state.gfx.cb.info.any_dest_read, logic_op_reads_dest,
++            roa_color, shader_modifies_coverage, dyns->ds.depth.test_enable);
+ 
+          /* HSR can_be_culled
+-            * - FUTURE: We could allow write-only side effects.
+-            * - FUTURE: we could allow any LD_TILE that's not used in CLPER or
+-            *   tex_lod operations. */
++          * - FUTURE: We could allow write-only side effects.
++          * - FUTURE: we could allow any LD_TILE that's not used in CLPER or
++          *   tex_lod operations. */
+          bool late_zs = out->earlyzs.update == MALI_PIXEL_KILL_FORCE_LATE;
+-         cfg.hsr_can_be_culled =
+-            !fs->info.fs.sidefx &&
+-            !fs->info.fs.hsr.wait_or_tile_access_before_atest_zsemit &&
+-            !fs->info.fs.hsr.rasterizer_coverage_read &&
+-            !fs->info.fs.hsr.ld_tile &&
+-            !fs->info.fs.hsr.centroid_interpolation &&
+-            (!shader_modifies_coverage || !cfg.z_write_or_stencil ||
+-               late_zs);
++         cfg.hsr_can_be_culled = pan_hsr_can_be_culled(
++            fs->info.fs.sidefx,
++            fs->info.fs.hsr.wait_or_tile_access_before_atest_zsemit,
++            fs->info.fs.hsr.rasterizer_coverage_read, fs->info.fs.hsr.ld_tile,
++            fs->info.fs.hsr.centroid_interpolation, shader_modifies_coverage,
++            cfg.z_write_or_stencil, late_zs);
+ 
+          /* Late HSR update */
+          cfg.hsr_update_operation = shader_modifies_coverage || late_zs
+@@ -2886,7 +2903,7 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
+                                        : MALI_HSR_UPDATE_EARLY;
+ 
+          /* Since we do not allow side effects for HSR, we can always have
+-            * the HSR kill op follow HSR update. */
++          * the HSR kill op follow HSR update. */
+          cfg.hsr_prepass_kill_operation =
+             MALI_HSR_PREPASS_KILL_FOLLOW_HSR_UPDATE;
+ 
+@@ -2897,12 +2914,6 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
+              cfg.hsr_prepass_kill_operation == MALI_HSR_PREPASS_KILL_LATE ||
+              out->earlyzs.update == MALI_PIXEL_KILL_FORCE_LATE ||
+              out->earlyzs.kill == MALI_PIXEL_KILL_FORCE_LATE);
+-
+-         /* Whether depth is written or stencil is used */
+-         const struct vk_depth_stencil_state *ds =
+-            &cmdbuf->vk.dynamic_graphics_state.ds;
+-         cfg.z_write_or_stencil =
+-            writes_z || (has_stencil_att(cmdbuf) && ds->stencil.test_enable);
+       } else {
+          cfg.hsr_can_cull = false;
+          cfg.hsr_can_be_culled = false;
+@@ -2934,9 +2945,13 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
+                  dyn_gfx_state_dirty(cmdbuf, DS_STENCIL_TEST_ENABLE) ||
+                  dyn_gfx_state_dirty(cmdbuf, DS_STENCIL_OP) ||
+                  dyn_gfx_state_dirty(cmdbuf, DS_STENCIL_WRITE_MASK) ||
++                 dyn_gfx_state_dirty(cmdbuf, CB_LOGIC_OP_ENABLE) ||
++                 dyn_gfx_state_dirty(cmdbuf, CB_LOGIC_OP) ||
++                 dyn_gfx_state_dirty(cmdbuf, CB_COLOR_WRITE_ENABLES) ||
+                  dyn_gfx_state_dirty(cmdbuf, CB_BLEND_ENABLES) ||
+                  dyn_gfx_state_dirty(cmdbuf, CB_BLEND_EQUATIONS) ||
+-                 dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS);
++                 dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS) ||
++                 gfx_state_dirty(cmdbuf, RENDER_STATE);
+ #endif
+    bool dcd0_dirty =
+       dyn_gfx_state_dirty(cmdbuf, RS_RASTERIZER_DISCARD_ENABLE) ||
+@@ -3014,6 +3029,74 @@ prepare_index_buffer(struct cs_builder *b,
+    }
+ }
+ 
++#if PAN_ARCH >= 13
++static enum mali_vrs_draw_rate
++panvk_translate_vrs_draw_rate(VkExtent2D size)
++{
++   unsigned w = size.width >= 4 ? 4 : (size.width >= 2 ? 2 : 1);
++   unsigned h = size.height >= 4 ? 4 : (size.height >= 2 ? 2 : 1);
++
++   switch ((w << 4) | h) {
++   case 0x11: return MALI_VRS_DRAW_RATE_1X1;
++   case 0x12: return MALI_VRS_DRAW_RATE_1X2;
++   case 0x14: return MALI_VRS_DRAW_RATE_1X4;
++   case 0x21: return MALI_VRS_DRAW_RATE_2X1;
++   case 0x22: return MALI_VRS_DRAW_RATE_2X2;
++   case 0x24: return MALI_VRS_DRAW_RATE_2X4;
++   case 0x41: return MALI_VRS_DRAW_RATE_4X1;
++   case 0x42: return MALI_VRS_DRAW_RATE_4X2;
++   case 0x44: return MALI_VRS_DRAW_RATE_4X4;
++   default:   return MALI_VRS_DRAW_RATE_1X1;
++   }
++}
++
++static enum mali_vrs_combiner
++panvk_translate_vrs_combiner(VkFragmentShadingRateCombinerOpKHR op)
++{
++   switch (op) {
++   case VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR:
++      return MALI_VRS_COMBINER_REPLACE;
++   case VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MIN_KHR:
++      return MALI_VRS_COMBINER_MIN;
++   case VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MAX_KHR:
++      return MALI_VRS_COMBINER_MAX;
++   case VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MUL_KHR:
++      return MALI_VRS_COMBINER_MUL;
++   case VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR:
++   default:
++      return MALI_VRS_COMBINER_KEEP;
++   }
++}
++#endif
++
++#if PAN_ARCH >= 12
++static enum mali_idvs_shading_mode
++panvk_select_idvs2_shading_mode(struct panvk_cmd_buffer *cmdbuf)
++{
++#if PAN_ARCH >= 13
++   if (PANVK_DEBUG(NO_DVS))
++      return MALI_IDVS_SHADING_MODE_EARLY;
++
++   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
++   if (!dev->csf.dvs_buf_ready)
++      return MALI_IDVS_SHADING_MODE_EARLY;
++
++   const struct panvk_shader_variant *hw_vs = get_hw_vs(cmdbuf);
++   const struct panvk_shader_variant *fs =
++      panvk_shader_only_variant(get_fs(cmdbuf));
++   const bool has_gs_or_tess =
++      cmdbuf->state.gfx.gs.shader != NULL ||
++      cmdbuf->state.gfx.tes.shader != NULL;
++   const bool multiview = cmdbuf->state.gfx.render.view_mask != 0;
++
++   if (hw_vs && fs && !hw_vs->info.writes_global && !has_gs_or_tess &&
++       !multiview)
++      return MALI_IDVS_SHADING_MODE_DEFERRED;
++#endif
++   return MALI_IDVS_SHADING_MODE_EARLY;
++}
++#endif
++
+ static void
+ set_tiler_idvs_flags(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
+                      const struct panvk_draw_info *draw)
+@@ -3039,7 +3122,8 @@ set_tiler_idvs_flags(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
+    bool dirty = hw_vs_user_dirty(cmdbuf) || fs_user_dirty(cmdbuf) ||
+                 gfx_state_dirty(cmdbuf, IDVS) ||
+                 dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLAMP_ENABLE) ||
+-                dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLIP_ENABLE);
++                dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLIP_ENABLE) ||
++                dyn_gfx_state_dirty(cmdbuf, FSR);
+ 
+    if (dirty) {
+       pan_pack(&tiler_idvs_flags, PRIMITIVE_FLAGS, cfg) {
+@@ -3073,6 +3157,11 @@ set_tiler_idvs_flags(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
+ #if PAN_ARCH >= 11
+       struct mali_primitive_flags_2_packed tiler_flags_2;
+       pan_pack(&tiler_flags_2, PRIMITIVE_FLAGS_2, cfg) {
++#if PAN_ARCH >= 13
++         cfg.vrs_draw_rate = panvk_translate_vrs_draw_rate(dyns->fsr.fragment_size);
++         cfg.vrs_combiner_0 = panvk_translate_vrs_combiner(dyns->fsr.combiner_ops[0]);
++         cfg.vrs_combiner_1 = panvk_translate_vrs_combiner(dyns->fsr.combiner_ops[1]);
++#endif
+ #if PAN_ARCH >= 14
+          cfg.view_mask = cmdbuf->state.gfx.render.view_mask;
+ #endif
+@@ -3620,7 +3709,7 @@ launch_draw(struct panvk_cmd_buffer *cmdbuf,
+ #if PAN_ARCH >= 12
+             cs_trace_run_idvs2(b, tracing_ctx, tracing_scratch_regs,
+                                flags_override.opaque[0], true, cs_undef(),
+-                               MALI_IDVS_SHADING_MODE_EARLY);
++                               panvk_select_idvs2_shading_mode(cmdbuf));
+ #else
+             cs_trace_run_idvs(b, tracing_ctx, tracing_scratch_regs,
+                               flags_override.opaque[0], true,
+@@ -3646,7 +3735,7 @@ launch_draw(struct panvk_cmd_buffer *cmdbuf,
+ #if PAN_ARCH >= 12
+          cs_trace_run_idvs2(b, tracing_ctx, tracing_scratch_regs,
+                             flags_override.opaque[0], true, cs_undef(),
+-                            MALI_IDVS_SHADING_MODE_EARLY);
++                            panvk_select_idvs2_shading_mode(cmdbuf));
+ #else
+          cs_trace_run_idvs(b, tracing_ctx, tracing_scratch_regs,
+                            flags_override.opaque[0], true,
+@@ -3865,7 +3954,7 @@ launch_indirect_draw(struct panvk_cmd_buffer *cmdbuf,
+ #if PAN_ARCH >= 12
+             cs_trace_run_idvs2(b, tracing_ctx, tracing_scratch_regs,
+                                flags_override.opaque[0], true, draw_id,
+-                               MALI_IDVS_SHADING_MODE_EARLY);
++                               panvk_select_idvs2_shading_mode(cmdbuf));
+ #else
+             cs_trace_run_idvs(
+                b, tracing_ctx, tracing_scratch_regs, flags_override.opaque[0],
+@@ -3891,7 +3980,7 @@ launch_indirect_draw(struct panvk_cmd_buffer *cmdbuf,
+ #if PAN_ARCH >= 12
+          cs_trace_run_idvs2(b, tracing_ctx, tracing_scratch_regs,
+                             flags_override.opaque[0], true, draw_id,
+-                            MALI_IDVS_SHADING_MODE_EARLY);
++                            panvk_select_idvs2_shading_mode(cmdbuf));
+ #else
+          cs_trace_run_idvs(
+             b, tracing_ctx, tracing_scratch_regs, flags_override.opaque[0],
+diff --git a/src/panfrost/vulkan/panvk_device.h b/src/panfrost/vulkan/panvk_device.h
+index 2ee2e8b..0387b5d 100644
+--- a/src/panfrost/vulkan/panvk_device.h
++++ b/src/panfrost/vulkan/panvk_device.h
+@@ -143,6 +143,7 @@ struct panvk_device {
+             uint16_t all_mask;
+             uint16_t all_iters_mask;
+          } sb;
++         bool dvs_buf_ready;
+       } csf;
+    };
+ 
+diff --git a/src/panfrost/vulkan/panvk_instance.c b/src/panfrost/vulkan/panvk_instance.c
+index b519885..0e757d2 100644
+--- a/src/panfrost/vulkan/panvk_instance.c
++++ b/src/panfrost/vulkan/panvk_instance.c
+@@ -54,6 +54,8 @@ static const struct debug_control panvk_debug_options[] = {
+    {"no_extended_va_range", PANVK_DEBUG_NO_EXTENDED_VA_RANGE},
+    {"hsr_prepass", PANVK_DEBUG_HSR_PREPASS},
+    {"no_crc", PANVK_DEBUG_NO_CRC},
++   {"no_hsr_prepass", PANVK_DEBUG_NO_HSR_PREPASS},
++   {"no_dvs", PANVK_DEBUG_NO_DVS},
+    {NULL, 0},
+ };
+ 
+diff --git a/src/panfrost/vulkan/panvk_instance.h b/src/panfrost/vulkan/panvk_instance.h
+index 4b9a528..999d883 100644
+--- a/src/panfrost/vulkan/panvk_instance.h
++++ b/src/panfrost/vulkan/panvk_instance.h
+@@ -35,6 +35,8 @@ enum panvk_debug_flags {
+    PANVK_DEBUG_NO_EXTENDED_VA_RANGE = 1 << 17,
+    PANVK_DEBUG_HSR_PREPASS = 1 << 18,
+    PANVK_DEBUG_NO_CRC = 1 << 19,
++   PANVK_DEBUG_NO_HSR_PREPASS = 1 << 20,
++   PANVK_DEBUG_NO_DVS = 1 << 21,
+ };
+ 
+ extern uint64_t panvk_debug;
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 9c14f7f..65e4637 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -451,8 +451,13 @@ panvk_physical_device_init(struct panvk_physical_device *device,
+    if (arch >= 10) {
+       /* XXX: Make dri options for thoses */
+       device->csf.tiler.chunk_size = 2 * 1024 * 1024;
+-      device->csf.tiler.initial_chunks = 5;
+-      device->csf.tiler.max_chunks = 64;
++      if (arch >= 13) {
++         device->csf.tiler.initial_chunks = 2;
++         device->csf.tiler.max_chunks = 552;
++      } else {
++         device->csf.tiler.initial_chunks = 5;
++         device->csf.tiler.max_chunks = 64;
++      }
+    }
+ 
+    if (arch != 10)
+diff --git a/src/panfrost/vulkan/panvk_vX_blend.c b/src/panfrost/vulkan/panvk_vX_blend.c
+index 80de080..8eadd05 100644
+--- a/src/panfrost/vulkan/panvk_vX_blend.c
++++ b/src/panfrost/vulkan/panvk_vX_blend.c
+@@ -12,6 +12,7 @@
+ #include "vk_graphics_state.h"
+ #include "vk_log.h"
+ 
++#include "pan_hsr.h"
+ #include "pan_nir.h"
+ #include "pan_shader.h"
+ 
+@@ -360,7 +361,12 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
+        */
+       pan_blend_optimize_equation(&rt->equation, rt->format, bs.constants);
+ 
+-      blend_info->any_dest_read |= pan_blend_reads_dest(rt->equation);
++      bool logicop_reads_dest =
++         bs.logicop_enable && !(is_float || util_format_is_srgb(rt->format)) &&
++         pan_logic_op_reads_dest(bs.logicop_func);
++
++      blend_info->any_dest_read |=
++         pan_blend_reads_dest(rt->equation) || logicop_reads_dest;
+ 
+       if (blend_needs_shader(&bs, i, &ff_blend_constant)) {
+          nir_alu_type src0_type = fs_info->bifrost.blend[loc].type;

@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "id": "panvk-ohos",
+  "name": "Mesa 27.0 PanVK (Arm Mali / Valhall v10-v13) for OpenHarmony",
+  "status": "tested",
+  "validation_scope": "offline-cross-build-and-host-tests (device runtime bring-up tracked separately)",
+  "license": "MIT",
+  "license_exceptions": [
+    "panvk/patches/local/0001-panvk-kbase-ohos-backend.patch includes include/drm-uapi/mali_kbase_ioctl.h under GPL-2.0 WITH Linux-syscall-note"
+  ],
+  "upstream": {
+    "name": "Mesa 3D",
+    "git_url": "https://gitlab.freedesktop.org/mesa/mesa.git",
+    "version": "27.0.0-devel",
+    "base_commit": "afe4417302913cefee143a390ae54b4f5198ac8c"
+  },
+  "build_system": "meson",
+  "cross_file": "scripts/cross/aarch64-linux-ohos-clang.ini",
+  "options_file": "panvk/meson-panvk-ohos.ini",
+  "build_options": [
+    "-Dbuildtype=release",
+    "-Dplatforms=",
+    "-Dgallium-drivers=",
+    "-Dvulkan-drivers=panfrost",
+    "-Dpanfrost-rust=true",
+    "-Dshader-cache=enabled",
+    "-Dllvm=disabled",
+    "-Dglx=disabled",
+    "-Degl=disabled",
+    "-Dopengl=false",
+    "-Dlibunwind=disabled",
+    "-Dvalgrind=disabled",
+    "-Dxmlconfig=disabled"
+  ],
+  "patch_series": [
+    "panvk/patches/series",
+    "panvk/patches/local/series"
+  ],
+  "expected_artifacts": [
+    "libvulkan_panfrost.so"
+  ],
+  "icd_manifest": "icd/panfrost_icd.aarch64.json",
+  "chip_profiles": {
+    "valhall_v13_mali_g925": {
+      "afbc_header_align_bytes": 4096,
+      "hsr_prepass_default": true,
+      "dvs_buf_pages": 6,
+      "kbase_cs_queue_group_create_bytes": 120,
+      "opt_in_afbc_env": "PANVK_OHOS_ALLOW_AFBC=1",
+      "notes": "Requires kernel driver with matching CS queue-group UAPI. Keep opt-in linear default when dual-engine coexistence is needed."
+    }
+  },
+  "reproducibility_env": {
+    "LC_ALL": "C",
+    "ZERO_AR_DATE": "1",
+    "SOURCE_DATE_EPOCH": "1766563200"
+  },
+  "notes": [
+    "panvk/patches/series holds upstream-clean MIT patches (mr1..mr4); panvk/patches/local/series holds the local-only kbase+OHOS backend patch.",
+    "For deterministic builds with Rust Kraid, apply -ffile-prefix-map and --remap-path-prefix via scripts/render_cross_file.py.",
+    "VK_KHR_fragment_shading_rate remains unexposed until attachment shading rate image binding and subpass validation are complete."
+  ]
+}

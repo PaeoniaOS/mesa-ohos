@@ -1,0 +1,17 @@
+SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note
+
+Scope in PaeoniaOS/mesa-ohos:
+  Applies strictly to the Linux kernel userspace API header
+  `include/drm-uapi/mali_kbase_ioctl.h` added by the local reference patch
+  `panvk/patches/local/0001-panvk-kbase-ohos-backend.patch` (upstream ARM
+  Mali kbase UAPI definitions).
+
+Linux-syscall-note exemption:
+  Being with the Linux-syscall-note exception, standard userspace programs
+  and libraries that use these kernel system call / ioctl definitions are
+  not considered derived works of the Linux kernel and remain usable under
+  their own permissive licenses (such as MIT).
+
+Full upstream license texts are maintained by the SPDX License List:
+  - GPL-2.0-only: https://spdx.org/licenses/GPL-2.0-only.html
+  - Linux-syscall-note: https://spdx.org/licenses/Linux-syscall-note.html

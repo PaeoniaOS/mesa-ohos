@@ -1,0 +1,244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PaeoniaOS Contributors <mesa-ohos-dev@example.invalid>
+Date: Thu, 24 Dec 2026 16:25:46 +0800
+Subject: [PATCH 2/3] ohos/panvk: support direct PanVK ICD loading, Mali-G925
+ guards, and OHOS loader paths
+
+License: BSD-3-Clause
+---
+ src/common/spirv/angle_spirv_utils.cpp       | 16 ++++-
+ src/common/vulkan/libvulkan_loader.cpp       | 67 ++++++++++++++++++++
+ src/libANGLE/renderer/vulkan/vk_renderer.cpp | 13 +++-
+ src/libEGL/libEGL_autogen.cpp                | 28 ++++++++
+ 4 files changed, 119 insertions(+), 5 deletions(-)
+
+diff --git a/src/common/spirv/angle_spirv_utils.cpp b/src/common/spirv/angle_spirv_utils.cpp
+index 868c65a..2466bd7 100644
+--- a/src/common/spirv/angle_spirv_utils.cpp
++++ b/src/common/spirv/angle_spirv_utils.cpp
+@@ -8,9 +8,11 @@
+ #include "spirv_types.h"
+ 
+ // SPIR-V tools include for AST validation.
+-#include <spirv-tools/libspirv.hpp>
++#if defined(ANGLE_ENABLE_ASSERTS) || defined(ANGLE_ENABLE_SPIRV_TOOLS_VALIDATION)
++#    include <spirv-tools/libspirv.hpp>
++#endif
+ 
+-#if defined(ANGLE_ENABLE_ASSERTS)
++#if defined(ANGLE_ENABLE_ASSERTS) || defined(ANGLE_ENABLE_SPIRV_TOOLS_VALIDATION)
+ constexpr bool kAngleAssertEnabled = true;
+ #else
+ constexpr bool kAngleAssertEnabled = false;
+@@ -23,6 +25,7 @@ namespace spirv
+ 
+ namespace
+ {
++#if defined(ANGLE_ENABLE_ASSERTS) || defined(ANGLE_ENABLE_SPIRV_TOOLS_VALIDATION)
+ void ValidateSpirvMessage(spv_message_level_t level,
+                           const char *source,
+                           const spv_position_t &position,
+@@ -41,10 +44,12 @@ spv_target_env GetEnv(const Blob &blob)
+             return SPV_ENV_VULKAN_1_1;
+     }
+ }
++#endif
+ }  // anonymous namespace
+ 
+ bool Validate(const Blob &blob)
+ {
++#if defined(ANGLE_ENABLE_ASSERTS) || defined(ANGLE_ENABLE_SPIRV_TOOLS_VALIDATION)
+     if (kAngleAssertEnabled)
+     {
+         spvtools::SpirvTools spirvTools(GetEnv(blob));
+@@ -64,6 +69,9 @@ bool Validate(const Blob &blob)
+ 
+         return result;
+     }
++#else
++    ANGLE_UNUSED_VARIABLE(blob);
++#endif
+ 
+     // "Validate()" is only used inside an ASSERT().
+     // Return false to indicate an error in case this is ever accidentally used somewhere else.
+@@ -72,12 +80,16 @@ bool Validate(const Blob &blob)
+ 
+ void Print(const Blob &blob)
+ {
++#if defined(ANGLE_ENABLE_ASSERTS) || defined(ANGLE_ENABLE_SPIRV_TOOLS_VALIDATION)
+     spvtools::SpirvTools spirvTools(GetEnv(blob));
+     std::string readableSpirv;
+     spirvTools.Disassemble(blob, &readableSpirv,
+                            SPV_BINARY_TO_TEXT_OPTION_COMMENT | SPV_BINARY_TO_TEXT_OPTION_INDENT |
+                                SPV_BINARY_TO_TEXT_OPTION_NESTED_INDENT);
+     INFO() << "Disassembled SPIR-V:\n" << readableSpirv.c_str();
++#else
++    ANGLE_UNUSED_VARIABLE(blob);
++#endif
+ }
+ 
+ }  // namespace spirv
+diff --git a/src/common/vulkan/libvulkan_loader.cpp b/src/common/vulkan/libvulkan_loader.cpp
+index 446c545..9d9608b 100644
+--- a/src/common/vulkan/libvulkan_loader.cpp
++++ b/src/common/vulkan/libvulkan_loader.cpp
+@@ -17,6 +17,72 @@ namespace vk
+ {
+ void *OpenLibVulkan()
+ {
++#if defined(ANGLE_USE_OHOS)
++    const std::string envLib = angle::GetEnvironmentVar("ANGLE_VULKAN_LIB");
++    if (!envLib.empty())
++    {
++        void *library = OpenSystemLibraryWithExtension(envLib.c_str(), SearchType::SystemDir);
++        if (library)
++        {
++            return library;
++        }
++    }
++    const std::string altEnvLib = angle::GetEnvironmentVar("ANGLE_OHOS_VULKAN_LIB");
++    if (!altEnvLib.empty())
++    {
++        void *library =
++            OpenSystemLibraryWithExtension(altEnvLib.c_str(), SearchType::SystemDir);
++        if (library)
++        {
++            return library;
++        }
++    }
++
++    const std::string directPanvk = angle::GetEnvironmentVar("ANGLE_OHOS_DIRECT_PANVK");
++    const bool preferDirectPanvk  = (directPanvk == "1");
++    constexpr const char *kOhosLoaderFirst[] = {
++        "libvulkan.so",
++        "libvulkan.so.1",
++        "libvulkan_panfrost.so",
++        "/vendor/lib64/libvulkan_panfrost.so",
++        "/vendor/lib64/libvulkan_panfrost_fallback.so",
++    };
++    constexpr const char *kOhosPanvkFirst[] = {
++        "libvulkan_panfrost.so",
++        "/vendor/lib64/libvulkan_panfrost.so",
++        "/vendor/lib64/libvulkan_panfrost_fallback.so",
++        "libvulkan.so",
++        "libvulkan.so.1",
++    };
++    const char *const *candidates = preferDirectPanvk ? kOhosPanvkFirst : kOhosLoaderFirst;
++    constexpr size_t kCandidateCount = 5U;
++    constexpr SearchType kOhosSearchTypes[] = {
++        SearchType::ModuleDir,
++        SearchType::SystemDir,
++    };
++    for (size_t i = 0; i < kCandidateCount; ++i)
++    {
++        const char *name = candidates[i];
++        if (name[0] == '/')
++        {
++            void *library = OpenSystemLibraryWithExtension(name, SearchType::SystemDir);
++            if (library)
++            {
++                return library;
++            }
++            continue;
++        }
++        for (angle::SearchType searchType : kOhosSearchTypes)
++        {
++            void *library = OpenSystemLibraryWithExtension(name, searchType);
++            if (library)
++            {
++                return library;
++            }
++        }
++    }
++    return nullptr;
++#else
+     constexpr const char *kLibVulkanNames[] = {
+ #if defined(ANGLE_PLATFORM_WINDOWS)
+         "vulkan-1.dll",
+@@ -54,6 +120,7 @@ void *OpenLibVulkan()
+     }
+ 
+     return nullptr;
++#endif
+ }
+ }  // namespace vk
+ }  // namespace angle
+diff --git a/src/libANGLE/renderer/vulkan/vk_renderer.cpp b/src/libANGLE/renderer/vulkan/vk_renderer.cpp
+index 5050b39..b7df6b6 100644
+--- a/src/libANGLE/renderer/vulkan/vk_renderer.cpp
++++ b/src/libANGLE/renderer/vulkan/vk_renderer.cpp
+@@ -2609,6 +2609,12 @@ angle::Result Renderer::initialize(vk::ErrorContext *context,
+         PFN_vkGetInstanceProcAddr vulkanLoaderGetInstanceProcAddr =
+             reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+                 angle::GetLibrarySymbol(mLibVulkanLibrary, "vkGetInstanceProcAddr"));
++        if (!vulkanLoaderGetInstanceProcAddr)
++        {
++            vulkanLoaderGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
++                angle::GetLibrarySymbol(mLibVulkanLibrary, "vk_icdGetInstanceProcAddr"));
++        }
++        ANGLE_VK_CHECK(context, vulkanLoaderGetInstanceProcAddr, VK_ERROR_INITIALIZATION_FAILED);
+ 
+         // Set all vk* function ptrs
+         {
+@@ -5862,7 +5868,7 @@ void Renderer::initFeatures(const vk::ExtensionNameList &deviceExtensionNames,
+         driverVersion =
+             angle::ParseNvidiaVulkanDriverVersion(mPhysicalDeviceProperties.driverVersion);
+     }
+-    else if (IsLinux() && (isIntel || isRADV))
++    else if (IsLinux() && (isIntel || isRADV || isMesaPanVK))
+     {
+         driverVersion =
+             angle::ParseMesaVulkanDriverVersion(mPhysicalDeviceProperties.driverVersion);
+@@ -5950,8 +5956,9 @@ void Renderer::initFeatures(const vk::ExtensionNameList &deviceExtensionNames,
+     // compression (but these formats are not renderable), and the benefits of host image copy
+     // outweigh framebuffer compression on sampled textures on the following GPUs:
+     //
+-    // - ARM
+-    ANGLE_FEATURE_CONDITION(&mFeatures, forceHostImageCopyForLuma, isARM);
++    // - ARM (guard PanVK so host image copy is only forced when driver exposes the extension)
++    ANGLE_FEATURE_CONDITION(&mFeatures, forceHostImageCopyForLuma,
++                            isARM && (!isMesaPanVK || mFeatures.supportsHostImageCopy.enabled));
+ 
+     // VK_EXT_pipeline_creation_feedback is promoted to core in Vulkan 1.3.
+     ANGLE_FEATURE_CONDITION(
+diff --git a/src/libEGL/libEGL_autogen.cpp b/src/libEGL/libEGL_autogen.cpp
+index 21eb7db..7b77e42 100644
+--- a/src/libEGL/libEGL_autogen.cpp
++++ b/src/libEGL/libEGL_autogen.cpp
+@@ -38,8 +38,36 @@ void EnsureEGLLoaded()
+     }
+ 
+     std::string errorOut;
++#if defined(ANGLE_USE_OHOS)
++    const char *envLib = getenv("ANGLE_GLESV2_LIB");
++    if (!envLib || !envLib[0])
++    {
++        envLib = getenv("ANGLE_OHOS_GLESV2_FALLBACK_PATH");
++    }
++    if (envLib && envLib[0])
++    {
++        gEntryPointsLib =
++            OpenSystemLibraryWithExtensionAndGetError(envLib, angle::SearchType::SystemDir, &errorOut);
++    }
++    if (!gEntryPointsLib)
++    {
++        gEntryPointsLib = OpenSystemLibraryAndGetError(ANGLE_DISPATCH_LIBRARY,
++                                                       angle::SearchType::ModuleDir, &errorOut);
++    }
++    if (!gEntryPointsLib)
++    {
++        gEntryPointsLib = OpenSystemLibraryAndGetError(ANGLE_DISPATCH_LIBRARY,
++                                                       angle::SearchType::SystemDir, &errorOut);
++    }
++    if (!gEntryPointsLib)
++    {
++        gEntryPointsLib = OpenSystemLibraryAndGetError("libGLESv2_panvk_fallback",
++                                                       angle::SearchType::ModuleDir, &errorOut);
++    }
++#else
+     gEntryPointsLib = OpenSystemLibraryAndGetError(ANGLE_DISPATCH_LIBRARY,
+                                                    angle::SearchType::ModuleDir, &errorOut);
++#endif
+     if (gEntryPointsLib)
+     {
+         LoadLibEGL_EGL(GlobalLoad);

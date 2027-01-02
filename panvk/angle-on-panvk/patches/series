@@ -1,0 +1,5 @@
+# ANGLE-on-PanVK OpenHarmony WSI patch series (BSD-3-Clause)
+# Base commit: 2590743ae56f23afd48e1659ea5ee32d9a8d1676 (upstream ANGLE)
+0001-ohos-native-wsi-afbc-sync.patch
+0002-ohos-panvk-direct-icd-loader.patch
+0003-ohos-panvk-wsi-afbc-hardening.patch

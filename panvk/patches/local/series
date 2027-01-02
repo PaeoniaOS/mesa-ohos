@@ -1,0 +1,3 @@
+# Local-only OHOS + kbase backend patch series (apply on top of mr1 + mr2)
+# Do NOT submit directly to upstream Mesa MRs.
+0001-panvk-kbase-ohos-backend.patch

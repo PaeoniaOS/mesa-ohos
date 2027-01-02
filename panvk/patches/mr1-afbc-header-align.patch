@@ -1,0 +1,259 @@
+From 4f44883ce6d400545130acb0edb1ef038e512beb Mon Sep 17 00:00:00 2001
+From: Panfrost Contributors <panfrost-dev@example.invalid>
+Date: Thu, 24 Dec 2026 15:39:44 +0800
+Subject: [PATCH] pan/lib,panvk: propagate optional afbc_header_align_B through
+ layout, RT, and texture descriptors
+
+Some display and gralloc stacks require stricter power-of-two AFBC header
+alignment (such as 4 KiB) even for non-TILED 16x16 superblock layouts,
+whereas architectural default alignment on arch >= 6 is 128 B.
+
+Introduce an opt-in afbc_header_align_B constraint (default 0 preserving
+exact architectural behavior), store the resolved body_offset_B in
+pan_afbc_image_slice_layout, consume it in RT attachment and texture
+plane emitters, plumb an internal panvk_image field, and add unit tests.
+
+Signed-off-by: Panfrost Contributors <panfrost-dev@example.invalid>
+License: MIT
+---
+ src/panfrost/lib/pan_afbc.h            | 13 +++++++
+ src/panfrost/lib/pan_desc.c            | 11 +++---
+ src/panfrost/lib/pan_layout.h          | 11 ++++++
+ src/panfrost/lib/pan_mod.c             | 19 +++++++---
+ src/panfrost/lib/pan_texture.c         |  7 +++-
+ src/panfrost/lib/tests/test-layout.cpp | 48 ++++++++++++++++++++++++++
+ src/panfrost/vulkan/panvk_image.c      |  2 ++
+ src/panfrost/vulkan/panvk_image.h      |  3 ++
+ 8 files changed, 103 insertions(+), 11 deletions(-)
+
+diff --git a/src/panfrost/lib/pan_afbc.h b/src/panfrost/lib/pan_afbc.h
+index cee7ee8..b700b85 100644
+--- a/src/panfrost/lib/pan_afbc.h
++++ b/src/panfrost/lib/pan_afbc.h
+@@ -423,6 +423,19 @@ pan_afbc_body_offset(unsigned arch, uint64_t modifier, uint32_t header_size)
+    return ALIGN_POT(header_size, pan_afbc_body_align(arch, modifier));
+ }
+ 
++/* Get the body offset for a given AFBC header size with an optional
++ * power-of-two minimum alignment override (0 preserves architectural default).
++ */
++static inline uint64_t
++pan_afbc_body_offset_aligned(unsigned arch, uint64_t modifier,
++                             uint64_t header_size, uint32_t min_align_B)
++{
++   uint64_t align = pan_afbc_body_align(arch, modifier);
++   if (min_align_B > align && util_is_power_of_two_nonzero(min_align_B))
++      align = min_align_B;
++   return ALIGN_POT(header_size, align);
++}
++
+ /*
+  * Determine the tile size used by AFBC. This tiles superblocks themselves.
+  * Current GPUs support either 8x8 tiling or no tiling (1x1) for most
+diff --git a/src/panfrost/lib/pan_desc.c b/src/panfrost/lib/pan_desc.c
+index ee5f338..d166242 100644
+--- a/src/panfrost/lib/pan_desc.c
++++ b/src/panfrost/lib/pan_desc.c
+@@ -286,8 +286,11 @@ get_afbc_att_mem_props(struct pan_image_plane_ref pref, unsigned mip_level,
+                                 : plane->layout.array_stride_B;
+ 
+    *row_stride = slayout->afbc.header.row_stride_B;
+-   *body_offset = pan_afbc_body_offset(PAN_ARCH, image->props.modifier,
+-                                       slayout->afbc.header.surface_size_B);
++   *body_offset =
++      slayout->afbc.body_offset_B
++         ? slayout->afbc.body_offset_B
++         : pan_afbc_body_offset(PAN_ARCH, image->props.modifier,
++                                slayout->afbc.header.surface_size_B);
+    *header = plane->base + slayout->offset_B + (stride_B * layer_or_z_slice);
+ }
+ 
+@@ -880,9 +883,7 @@ GENX(pan_emit_afbc_color_attachment)(const struct pan_attachment_info *att,
+       const struct pan_image_slice_layout *slayout =
+          &plane->layout.slices[iview->first_level];
+ 
+-      cfg.body_size = slayout->afbc.surface_stride_B -
+-                      pan_afbc_body_offset(PAN_ARCH, image->props.modifier,
+-                                           slayout->afbc.header.surface_size_B);
++      cfg.body_size = slayout->afbc.surface_stride_B - body_offset;
+       cfg.chunk_size = 9;
+       cfg.sparse = true;
+ #endif
+diff --git a/src/panfrost/lib/pan_layout.h b/src/panfrost/lib/pan_layout.h
+index d9f3ce1..9ecd35c 100644
+--- a/src/panfrost/lib/pan_layout.h
++++ b/src/panfrost/lib/pan_layout.h
+@@ -41,6 +41,12 @@ struct pan_afbc_image_slice_layout {
+       uint32_t surface_size_B;
+    } header;
+ 
++   /* Resolved offset in bytes from the AFBC header base to the payload body.
++    * Matches pan_afbc_body_offset() when afbc_header_align_B is 0, or reflects
++    * the stricter opt-in alignment requested via layout constraints.
++    */
++   uint32_t body_offset_B;
++
+    /* For 3D textures, this is the stride in bytes between AFBC headers of two
+     * consecutive Z slices. For 2D, this is the total size of the 2D level.
+     */
+@@ -145,6 +151,11 @@ struct pan_image_layout_constraints {
+    /* When true, AFBC/AFRC imports are stricter than they were when those
+     * modifiers where introduced. */
+    bool strict;
++
++   /* Optional power-of-two minimum AFBC header-to-body alignment in bytes.
++    * 0 preserves standard architectural alignment (128 B non-TILED, 4096 B TILED).
++    */
++   uint32_t afbc_header_align_B;
+ };
+ 
+ /*
+diff --git a/src/panfrost/lib/pan_mod.c b/src/panfrost/lib/pan_mod.c
+index 3ad382d..2872f4c 100644
+--- a/src/panfrost/lib/pan_mod.c
++++ b/src/panfrost/lib/pan_mod.c
+@@ -159,20 +159,29 @@ pan_mod_afbc_init_slice_layout(
+    const unsigned surface_stride_sb =
+       row_stride_sb * (aligned_extent_px.height / afbc_tile_extent_px.height);
+ 
++   const uint32_t min_afbc_align_B =
++      layout_constraints ? layout_constraints->afbc_header_align_B : 0;
++   if (min_afbc_align_B && !util_is_power_of_two_nonzero(min_afbc_align_B))
++      return false;
++
+    uint64_t hdr_surf_size_B =
+       (uint64_t)surface_stride_sb * AFBC_HEADER_BYTES_PER_TILE;
+-   uint64_t body_offset_B =
+-      pan_afbc_body_offset(PAN_ARCH, props->modifier, hdr_surf_size_B);
++   if (hdr_surf_size_B > UINT32_MAX)
++      return false;
++
++   uint64_t body_offset_B = pan_afbc_body_offset_aligned(
++      PAN_ARCH, props->modifier, hdr_surf_size_B, min_afbc_align_B);
++   if (body_offset_B > UINT32_MAX)
++      return false;
++
+    uint64_t surf_stride_B =
+       body_offset_B + ((uint64_t)surface_stride_sb * afbc_tile_payload_size_B);
+ 
+    slayout->afbc.header.surface_size_B = hdr_surf_size_B;
++   slayout->afbc.body_offset_B = (uint32_t)body_offset_B;
+    slayout->afbc.surface_stride_B = surf_stride_B;
+    slayout->size_B = surf_stride_B * mip_extent_px.depth;
+ 
+-   if (hdr_surf_size_B > UINT32_MAX)
+-      return false;
+-
+    return true;
+ }
+ 
+diff --git a/src/panfrost/lib/pan_texture.c b/src/panfrost/lib/pan_texture.c
+index 6791375..4212bb6 100644
+--- a/src/panfrost/lib/pan_texture.c
++++ b/src/panfrost/lib/pan_texture.c
+@@ -602,9 +602,14 @@ get_afbc_plane_props(const struct pan_image_view *iview, int plane_idx,
+    const struct pan_image_slice_layout *slayout =
+       &plane->layout.slices[mip_level];
+ 
++   const uint32_t default_body_offset = pan_afbc_body_offset(
++      PAN_ARCH, pref.image->props.modifier, slayout->afbc.header.surface_size_B);
+    *header_pointer = plane->base + slayout->offset_B;
+    *header_row_stride = slayout->afbc.header.row_stride_B;
+-   *header_slice_size = slayout->afbc.header.surface_size_B;
++   *header_slice_size =
++      (slayout->afbc.body_offset_B > default_body_offset)
++         ? slayout->afbc.body_offset_B
++         : slayout->afbc.header.surface_size_B;
+    *header_slice_stride = 0;
+    *size = slayout->size_B;
+ 
+diff --git a/src/panfrost/lib/tests/test-layout.cpp b/src/panfrost/lib/tests/test-layout.cpp
+index 4910541..fd1f83e 100644
+--- a/src/panfrost/lib/tests/test-layout.cpp
++++ b/src/panfrost/lib/tests/test-layout.cpp
+@@ -1217,3 +1217,51 @@ TEST(AFBCP, PayloadLayout)
+       ASSERT_EQ(layout[i].offset, expected_layout[i].offset);
+    }
+ }
++
++TEST(AFBCLayout, OptionalHeaderAlign4K)
++{
++   uint64_t modifier = DRM_FORMAT_MOD_ARM_AFBC(
++      AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 | AFBC_FORMAT_MOD_YTR |
++      AFBC_FORMAT_MOD_SPLIT | AFBC_FORMAT_MOD_SPARSE);
++
++   struct pan_image_props p = {
++      .modifier = modifier,
++      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
++      .extent_px = {
++         .width = 1440,
++         .height = 3200,
++         .depth = 1,
++      },
++      .nr_samples = 1,
++      .dim = MALI_TEXTURE_DIMENSION_2D,
++      .nr_slices = 1,
++   };
++
++   /* Default (min_align=0) preserves architectural 128 B alignment (0x46500). */
++   struct pan_image_layout l_default = {};
++   ASSERT_TRUE(layout_init(13, &p, 0, NULL, &l_default));
++   EXPECT_EQ(l_default.slices[0].afbc.header.surface_size_B, 0x46500u);
++   EXPECT_EQ(l_default.slices[0].afbc.body_offset_B, 0x46500u);
++   EXPECT_EQ(l_default.slices[0].afbc.surface_stride_B,
++             0x46500u + 18000ull * 1024ull);
++
++   /* Explicit 4096 B alignment rounds body_offset_B to 0x47000 (+0xB00) while
++    * preserving raw header.surface_size_B (0x46500). */
++   struct pan_image_layout_constraints c_4k = {
++      .afbc_header_align_B = 4096,
++   };
++   struct pan_image_layout l_4k = {};
++   ASSERT_TRUE(layout_init(13, &p, 0, &c_4k, &l_4k));
++   EXPECT_EQ(l_4k.slices[0].afbc.header.surface_size_B, 0x46500u);
++   EXPECT_EQ(l_4k.slices[0].afbc.body_offset_B, 0x47000u);
++   EXPECT_EQ(l_4k.slices[0].afbc.surface_stride_B,
++             0x47000u + 18000ull * 1024ull);
++   EXPECT_EQ(l_4k.slices[0].size_B, 0x47000u + 18000ull * 1024ull);
++
++   /* Non-power-of-two alignment constraint must be rejected cleanly. */
++   struct pan_image_layout_constraints c_bad = {
++      .afbc_header_align_B = 3000,
++   };
++   struct pan_image_layout l_bad = {};
++   EXPECT_FALSE(layout_init(13, &p, 0, &c_bad, &l_bad));
++}
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index e1ae24c..a16db56 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -496,6 +496,7 @@ panvk_image_init_layouts(struct panvk_image *image,
+    const bool use_strict_import = strict_import(image);
+    struct pan_image_layout_constraints plane_layout = {
+       .offset_B = 0,
++      .afbc_header_align_B = image->afbc_header_align_B,
+    };
+    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
+       if (explicit_info) {
+@@ -504,6 +505,7 @@ panvk_image_init_layouts(struct panvk_image *image,
+             .wsi_row_pitch_B = explicit_info->pPlaneLayouts[plane].rowPitch,
+             .wsi_array_pitch_B = explicit_info->pPlaneLayouts[plane].arrayPitch,
+             .strict = use_strict_import,
++            .afbc_header_align_B = image->afbc_header_align_B,
+          };
+       }
+ 
+diff --git a/src/panfrost/vulkan/panvk_image.h b/src/panfrost/vulkan/panvk_image.h
+index cbf8f40..fcbcafb 100644
+--- a/src/panfrost/vulkan/panvk_image.h
++++ b/src/panfrost/vulkan/panvk_image.h
+@@ -51,6 +51,9 @@ struct panvk_image {
+ 
+    /* Whether this image is part of a WSI swapchain. */
+    bool wsi_swapchain_image;
++
++   /* Optional power-of-two minimum AFBC header alignment in bytes (0 = default). */
++   uint32_t afbc_header_align_B;
+ };
+ 
+ VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_image, vk.base, VkImage,

@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/PaeoniaOS/mesa-ohos/blob/main/icd/icd.schema.json",
+  "title": "Khronos Vulkan ICD Manifest (PaeoniaOS/mesa-ohos)",
+  "description": "Schema validating pure-text Vulkan ICD JSON manifests following the Khronos Vulkan Loader specification.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "file_format_version",
+    "ICD"
+  ],
+  "properties": {
+    "file_format_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "description": "Khronos ICD manifest format version (typically 1.0.0 or 1.0.1)."
+    },
+    "ICD": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "library_path",
+        "api_version"
+      ],
+      "properties": {
+        "library_path": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\.so(\\.[0-9]+)*$",
+          "description": "Shared library basename or target-rootfs path (must not contain workstation home paths)."
+        },
+        "api_version": {
+          "type": "string",
+          "pattern": "^1\\.[0-9]+\\.[0-9]+$",
+          "description": "Maximum Vulkan API version exposed by the ICD."
+        },
+        "is_portability_driver": {
+          "type": "boolean"
+        },
+        "library_arch": {
+          "type": "string",
+          "enum": [
+            "32",
+            "64"
+          ]
+        }
+      }
+    }
+  }
+}

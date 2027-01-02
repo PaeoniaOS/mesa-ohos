@@ -1,0 +1,6 @@
+# Upstream-clean Mesa 27.0 PanVK / Panfrost / Kraid patch series (MIT)
+# Base commit: afe4417302913cefee143a390ae54b4f5198ac8c (Mesa 27.0.0-devel)
+mr1-afbc-header-align.patch
+mr2-v13-hsr-prepass-safety.patch
+mr3-panvk-soft-rt-skeleton.patch
+mr4-kraid-v13-rtu-gate.patch

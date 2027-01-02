@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "id": "angle-on-panvk-ohos",
+  "name": "ANGLE OpenGL ES 3.x on PanVK Vulkan ICD (OpenHarmony musl)",
+  "status": "tested",
+  "validation_scope": "offline-cross-build-and-host-tests (device runtime bring-up tracked separately)",
+  "license": "BSD-3-Clause",
+  "license_file": "LICENSES/BSD-3-Clause.txt",
+  "upstream": {
+    "name": "ANGLE",
+    "git_url": "https://chromium.googlesource.com/angle/angle.git",
+    "version": "main-pinned",
+    "base_commit": "2590743ae56f23afd48e1659ea5ee32d9a8d1676",
+    "deps_pins": {
+      "vulkan-headers": "b32b336",
+      "spirv-headers": "ce4f29c",
+      "spirv-tools": "893d515",
+      "vulkan_memory_allocator": "7e55b01",
+      "zlib": "2ca6c6d"
+    }
+  },
+  "build_system": "gn",
+  "cross_file": null,
+  "options_file": null,
+  "build_options": [
+    "target_os=\"linux\"",
+    "target_cpu=\"arm64\"",
+    "is_debug=false",
+    "angle_enable_vulkan=true",
+    "angle_enable_gl=false",
+    "angle_enable_null=false",
+    "angle_use_x11=false",
+    "angle_use_wayland=false",
+    "angle_standalone=true",
+    "ANGLE_USE_OHOS=1"
+  ],
+  "patch_series": [
+    "panvk/angle-on-panvk/patches/series"
+  ],
+  "expected_artifacts": [
+    "libEGL_angle.so",
+    "libGLESv2_angle.so"
+  ],
+  "env_controls": {
+    "ANGLE_VULKAN_LIB": "Override Vulkan loader or ICD library path",
+    "ANGLE_OHOS_VULKAN_LIB": "Secondary override for OHOS Vulkan library path",
+    "ANGLE_OHOS_DIRECT_PANVK": "Set to 1 to prefer direct libvulkan_panfrost.so loading",
+    "ANGLE_GLESV2_LIB": "Override libGLESv2 dispatch library path",
+    "ANGLE_OHOS_GLESV2_FALLBACK_PATH": "Fallback dispatch library path",
+    "PANVK_OHOS_ALLOW_AFBC": "Set to 1 to opt into 4K-aligned AFBC swapchain allocation"
+  },
+  "notes": [
+    "Nested under panvk/angle-on-panvk/ to preserve the 6 top-level directories in AGENTS.md pending any Shared Module RFC.",
+    "Conformant runtime GLES negotiation caps at GLES 3.1 until geometryShader, tessellationShader, VK_EXT_transform_feedback, and VK_EXT_primitives_generated_query are all exposed by the Vulkan ICD.",
+    "Supports GL_ANGLE_shader_pixel_local_storage(_coherent) over TBDR InputAttachment; does not claim GL_EXT_shader_pixel_local_storage.",
+    "Direct 56-byte BufferHandle to 64-byte OHBufferHandle marshaling is included in OhosDjmdUtils."
+  ]
+}

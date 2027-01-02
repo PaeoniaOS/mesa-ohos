@@ -1,6 +1,6 @@
-# CI Scope — Verifies: [SCAFFOLD_ONLY] reusable org hygiene & DCO 1.1 gate, Markdown table column balance, and syntax checks on any .py/.sh files present.
-# CI Scope — Does NOT verify: Mesa 3D compilation, Meson/Ninja builds, Vulkan ICD loading, or GPU hardware rendering (no source code yet).
-name: Hygiene, DCO & Syntax Gate
+# CI Scope — Verifies: reusable org hygiene & DCO 1.1 gate, Python/Shell syntax, full offline repository verifier (ICD JSON, unified-diff patch series, recipes, Meson cross-file rendering, SPDX headers, path hygiene), and PEP 420 unit tests under python3 -O -B.
+# CI Scope — Does NOT verify: full upstream Mesa 3D or ANGLE compilation (requires external upstream checkouts and OHOS NDK/musl toolchain), live Vulkan ICD loading, or GPU hardware rendering.
+name: Hygiene, DCO & Offline Verification Gate
 
 on:
   push:
@@ -15,22 +15,34 @@ jobs:
   hygiene:
     uses: PaeoniaOS/.github/.github/workflows/reusable-hygiene-gate.yml@main
 
-  syntax:
-    name: Script & Config Syntax Check
+  verify:
+    name: Offline Patch, Recipe, ICD & Unit Test Gate
     runs-on: ubuntu-latest
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
     steps:
       - uses: actions/checkout@v7
-      - name: Verify Python & Shell Script Syntax
+      - name: Verify Python & Shell Syntax
         run: |
-          python3 -c '
-          import os, py_compile, subprocess
+          python3 -O -B -c '
+          import os, pathlib, subprocess
           for dp, dn, fn in os.walk("."):
-              dn[:] = [d for d in dn if d != ".git"]
+              dn[:] = [d for d in dn if d not in (".git", "__pycache__")]
               for f in fn:
                   p = os.path.join(dp, f)
                   if f.endswith(".py"):
-                      py_compile.compile(p, doraise=True)
+                      compile(pathlib.Path(p).read_text(encoding="utf-8"), p, "exec")
                   elif f.endswith(".sh"):
                       subprocess.check_call(["bash", "-n", p])
           print("SYNTAX_CHECK_PASS")
           '
+      - name: Run Repository Offline Verifier
+        run: python3 -O -B scripts/verify_mesa_ohos.py --root .
+      - name: Validate Patch Series Offline
+        run: |
+          python3 -O -B scripts/apply_patches.py --series panvk/patches/series --dry-run
+          python3 -O -B scripts/apply_patches.py --series panvk/patches/local/series --dry-run
+          python3 -O -B scripts/apply_patches.py --series panvk/angle-on-panvk/patches/series --dry-run
+          python3 -O -B scripts/apply_patches.py --series wsi-ohos/patches/series --relative-to . --dry-run
+      - name: Run Unit Tests (-O -B, PEP 420)
+        run: python3 -O -B -m unittest discover -s tests -v

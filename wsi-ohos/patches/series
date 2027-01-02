@@ -1,0 +1,8 @@
+# Cross-stack OpenHarmony WSI patch index (relative to repository root)
+# Mesa 27.0 PanVK AFBC alignment and kbase+OHOS native buffer support:
+panvk/patches/mr1-afbc-header-align.patch
+panvk/patches/local/0001-panvk-kbase-ohos-backend.patch
+# ANGLE-on-Vulkan native OHOS WSI, direct ICD loading, and hardening:
+panvk/angle-on-panvk/patches/0001-ohos-native-wsi-afbc-sync.patch
+panvk/angle-on-panvk/patches/0002-ohos-panvk-direct-icd-loader.patch
+panvk/angle-on-panvk/patches/0003-ohos-panvk-wsi-afbc-hardening.patch

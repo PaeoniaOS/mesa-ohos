@@ -1,36 +1,40 @@
 # AGENTS.md - PaeoniaOS/mesa-ohos
 
 ## 1. Identity & Real Status
-- **Status: RFC / Directory Scaffold (No Source Code Yet) [SCAFFOLD_ONLY]**
-- **Repository**: `PaeoniaOS/mesa-ohos` (planned cross-silicon home for Mesa 3D OpenHarmony WSI patches, open GPU recipes, and Vulkan ICD JSON templates under Route A Pure OSS).
-- **Project scope**: PaeoniaOS is **not a standalone OS**; once code lands, this repo holds `MIT`-licensed patches, build recipes, and text manifests only (zero binaries).
+- **Status: Active Patch, Recipe & Manifest Repository (Offline Verified)**
+- **Repository**: `PaeoniaOS/mesa-ohos` (cross-silicon home for Mesa 3D OpenHarmony WSI contracts/patches, PanVK/ANGLE-on-PanVK recipes, Meson cross-file templates, pure-text Vulkan ICD manifests, and offline verification tooling under Route A Pure OSS).
+- **Project scope**: PaeoniaOS is **not a standalone OS**. This repository holds UTF-8 patches, build recipes, cross-file templates, and pure-text manifests only (zero binaries).
 
 ## 2. Directory Ownership & Key Symbols
-- `wsi-ohos/`: Planned OpenHarmony NativeWindow and DRM-KMS WSI patches (currently bilingual `README*.md` only).
-- `turnip/`: Planned Qualcomm Adreno `Turnip` Vulkan and `Freedreno FD5xx` recipes (currently `README*.md` only).
-- `panvk/`: Planned Arm Mali `Panfrost` / `PanVK` recipes (currently `README*.md` only).
-- `venus/`: Planned VirtIO-GPU `Venus`, `Zink`, and experimental `PowerVR` recipes (currently `README*.md` only).
-- `icd/`: Planned pure-text Vulkan ICD JSON and EGL loader templates (currently `README*.md` only).
-- `scripts/`: Planned Meson cross-files and offline patch helpers (currently `README*.md` only).
-- `.github/workflows/ci.yml`: Shared hygiene gate + Python/Shell syntax checker.
+- `wsi-ohos/`: OpenHarmony NativeWindow / BufferHandle WSI interface contract (`include/vulkan_ohos_ext_contract.h`, `CONTRACT*.md`) and cross-stack patch index (`patches/series`).
+- `panvk/`: Mesa 27.0 Panfrost / PanVK / Kraid build recipe (`recipe.json`, `status: "tested"` offline), Meson options (`meson-panvk-ohos.ini`), upstream-clean `MIT` patches (`patches/mr1..mr4`), and isolated local kbase+OHOS backend patch (`patches/local/`).
+- `panvk/angle-on-panvk/`: ANGLE-on-PanVK OHOS WSI `BSD-3-Clause` patch series (`patches/0001..0003`) and build recipe (`recipe.json`), nested under `panvk/` to preserve the 6 top-level directories pending any Shared Module RFC.
+- `turnip/`: Experimental Qualcomm Adreno `Turnip` / `Freedreno FD5xx` recipe template (`recipe.json`, `status: "experimental"`, zero fabricated patches).
+- `venus/`: Experimental VirtIO-GPU `Venus` / `Zink` recipe template (`recipe.json`, `status: "experimental"`, zero fabricated patches) plus `PowerVR` notes.
+- `icd/`: Khronos Vulkan ICD JSON manifests (`panfrost_icd.aarch64.json`, `freedreno_icd.aarch64.json`, `lvp_icd.aarch64.json`), JSON Schema (`icd.schema.json`), and GLVND EGL vendor manifest (`50_mesa_ohos_egl.json`).
+- `scripts/`: Parameterized Meson cross-file templates (`cross/*.ini`), `render_cross_file.py`, `apply_patches.py`, and `verify_mesa_ohos.py`.
+- `tests/`: PEP 420 offline unit & negative boundary test suite (`test_mesa_ohos.py`).
+- `LICENSES/` & `NOTICE`: Multi-license inventory (`MIT`, `BSD-3-Clause`, and `GPL-2.0 WITH Linux-syscall-note` for the Mali kbase UAPI header).
 
 ## 3. Clean-Container Verified Commands & CI Boundary
-- `python3 -c "import os, py_compile, subprocess; ..."`: Checks syntax of any `.py` and `.sh` files present (currently 0 code files; prints `SYNTAX_CHECK_PASS`).
-- **CI verifies**: Reusable org hygiene & DCO 1.1 gate, Markdown table column balance, and `.py`/`.sh` syntax checks.
-- **CI does NOT verify**: Mesa 3D compilation, Meson/Ninja builds, Vulkan ICD loading, shader execution, or GPU hardware rendering.
+- `python3 -O -B scripts/verify_mesa_ohos.py --root .`: Validates zero binaries, zero leaked workstation paths, zero middle dots, SPDX headers, ICD JSON manifests, unified `recipe.json` schema, patch series integrity, Markdown table balance, and cross-file rendering.
+- `python3 -O -B scripts/apply_patches.py --series <path> --dry-run`: Offline unified-diff parser and hunk line-count validator.
+- `python3 -O -B -m unittest discover -s tests -v`: Runs positive and negative boundary unit tests without assertions stripped failure.
+- **CI verifies**: Reusable org hygiene & DCO 1.1 gate, syntax, offline verifier, patch-series structural integrity, and unit tests.
+- **CI does NOT verify**: Full upstream Mesa 3D or ANGLE compilation (requires external upstream checkouts and OHOS NDK/musl toolchain), live Vulkan ICD loading, or GPU hardware rendering.
 
 ## 4. Hard Invariants
 - **DCO 1.1**: Every non-merge commit requires `Signed-off-by:` (`git commit -s`).
-- **SPDX firewall**: All future patches, scripts, and manifests must be `MIT`-compatible (`SPDX-License-Identifier: MIT`) to match upstream Mesa 3D; never import `GPL-*` code or proprietary vendor GPU blobs.
-- **Cross-repo sync**: Keep `README.md`, `README.zh-CN.md`, `PaeoniaOS/PaeoniaOS/manifests/components.toml`, and `PaeoniaOS/docs` aligned whenever status moves beyond `[SCAFFOLD_ONLY]`.
-- **Zero-blob & hygiene**: Zero `.so`/`.bin`/compiled artifacts, zero private-repo clickable 404 URLs, zero personal `/home/<user>/` paths, zero middle dots (`U+00B7`/`U+30FB`).
+- **SPDX & multi-license firewall**: Original scripts, cross-files, recipes, ICDs, `wsi-ohos/`, and `panvk/patches/mr1..mr4` are `MIT`. `panvk/angle-on-panvk/patches/` is `BSD-3-Clause` (`LICENSES/BSD-3-Clause.txt`). `include/drm-uapi/mali_kbase_ioctl.h` inside `panvk/patches/local/` carries upstream `GPL-2.0 WITH Linux-syscall-note` (`LICENSES/GPL-2.0-WITH-Linux-syscall-note.txt`). Never import disallowed copyleft code or proprietary GPU blobs.
+- **Zero-blob & hygiene**: Zero `.so`/`.bin`/compiled artifacts, zero private-repo clickable 404 URLs, zero personal workstation home paths, zero internal codenames, zero middle dots (`U+00B7`/`U+30FB`).
+- **Cross-repo sync**: Keep `README.md`, `README.zh-CN.md`, `PaeoniaOS/PaeoniaOS/manifests/components.toml`, and `PaeoniaOS/docs` aligned when repository status advances.
 
 ## 5. Anti-Hallucination & Known Limits
-- Do **not** claim compilable Mesa patches, Meson cross-files, or Vulkan ICD JSON files exist in this repository yet.
-- Per-SoC vendor GPU wrappers belong in `PaeoniaOS-Devices/*-bsp`, not here; open a Shared Module RFC in `PaeoniaOS/.github` before adding a new driver track.
-- Remove the `[SCAFFOLD_ONLY]` banner only after real buildable recipes and host CI build verification land.
+- Mark `turnip/` and `venus/` honestly as `experimental` recipe templates until validated OHOS patches land.
+- Do not claim CI compiles full Mesa 3D or ANGLE binaries or validates live hardware rendering.
+- Per-SoC vendor GPU wrappers belong in `PaeoniaOS-Devices/*-bsp`; open a Shared Module RFC in `PaeoniaOS/.github` before adding a new top-level driver track.
 
 ## 6. PR Discipline
-- Keep PRs in `Draft` until CI hygiene/syntax checks pass and bilingual `README*.md` files are updated.
+- Keep PRs in `Draft` until CI hygiene, verifier, and unit tests pass and bilingual `README*.md` files are updated.
 - Never write bare GitHub user handles or org-team mentions in commits, PR bodies, or docs.
-- Preserve Scheme 1 single-maintainer `.github/CODEOWNERS`; never switch it to an org-team entry.
+- Preserve Scheme 1 single-maintainer `.github/CODEOWNERS`.

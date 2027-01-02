@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "id": "turnip-freedreno-ohos",
+  "name": "Mesa Turnip (Vulkan) & Freedreno FD5xx for OpenHarmony (Experimental)",
+  "status": "experimental",
+  "validation_scope": "recipe-template-only (no validated OHOS patch series or CI compilation yet)",
+  "license": "MIT",
+  "upstream": {
+    "name": "Mesa 3D",
+    "git_url": "https://gitlab.freedesktop.org/mesa/mesa.git",
+    "version": "27.0.0-devel",
+    "base_commit": "afe4417302913cefee143a390ae54b4f5198ac8c"
+  },
+  "build_system": "meson",
+  "cross_file": "scripts/cross/aarch64-linux-ohos-ndk.ini",
+  "options_file": "turnip/meson-turnip-ohos.ini",
+  "build_options": [
+    "-Dbuildtype=release",
+    "-Dplatforms=",
+    "-Dgallium-drivers=freedreno",
+    "-Dvulkan-drivers=freedreno",
+    "-Dfreedreno-kmds=msm,kgsl",
+    "-Dshader-cache=enabled",
+    "-Dllvm=disabled",
+    "-Dglx=disabled",
+    "-Degl=disabled",
+    "-Dopengl=false"
+  ],
+  "patch_series": [],
+  "expected_artifacts": [
+    "libvulkan_freedreno.so"
+  ],
+  "icd_manifest": "icd/freedreno_icd.aarch64.json",
+  "chip_profiles": {
+    "adreno_a6xx_a7xx_a8xx": {
+      "driver": "turnip",
+      "kmd_candidates": [
+        "msm",
+        "kgsl"
+      ],
+      "notes": "Target SoCs include SM8250, SM8550, and SM8850. Upstream Turnip Vulkan WSI for OHOS requires dedicated validation before promoting out of experimental."
+    },
+    "adreno_fd5xx": {
+      "driver": "freedreno",
+      "kmd_candidates": [
+        "msm"
+      ],
+      "notes": "Legacy SDM660 (Adreno 512) uses Gallium Freedreno rather than Turnip Vulkan."
+    }
+  },
+  "notes": [
+    "Recipe template only: no unverified patches are fabricated or shipped here.",
+    "Adjust -Dfreedreno-kmds=msm or kgsl based on the target kernel driver ABI."
+  ]
+}

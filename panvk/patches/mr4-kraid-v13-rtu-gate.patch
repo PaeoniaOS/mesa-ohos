@@ -1,0 +1,84 @@
+From 4a3ec9f10878059e6c72b46b8486c3649463a92a Mon Sep 17 00:00:00 2001
+From: Panfrost Contributors <panfrost-dev@example.invalid>
+Date: Thu, 24 Dec 2026 15:41:25 +0800
+Subject: [PATCH] pan/kraid: add clean-room v13 RTU capability gate and unit
+ tests
+
+Introduce a strict clean-room RTU eligibility gate requiring arch >= 13,
+hardware RTU capability, and !force_soft_rt, preventing non-RTU GPUs from
+emitting hardware RTU paths and preserving PANVK_DEBUG=soft_rt fallback.
+
+Signed-off-by: Panfrost Contributors <panfrost-dev@example.invalid>
+License: MIT
+---
+ src/panfrost/compiler/kraid/lib.rs      |  1 +
+ src/panfrost/compiler/kraid/rtu_gate.rs | 48 +++++++++++++++++++++++++
+ 2 files changed, 49 insertions(+)
+ create mode 100644 src/panfrost/compiler/kraid/rtu_gate.rs
+
+diff --git a/src/panfrost/compiler/kraid/lib.rs b/src/panfrost/compiler/kraid/lib.rs
+index 4bf3e7b..87ca57a 100644
+--- a/src/panfrost/compiler/kraid/lib.rs
++++ b/src/panfrost/compiler/kraid/lib.rs
+@@ -41,6 +41,7 @@ mod reconvergence;
+ mod remat_constants;
+ mod repair_ssa;
+ mod required_waits;
++mod rtu_gate;
+ mod schedule;
+ mod small_constants;
+ mod spill;
+diff --git a/src/panfrost/compiler/kraid/rtu_gate.rs b/src/panfrost/compiler/kraid/rtu_gate.rs
+new file mode 100644
+index 0000000..cd1f62e
+--- /dev/null
++++ b/src/panfrost/compiler/kraid/rtu_gate.rs
+@@ -0,0 +1,48 @@
++// Copyright © 2026 Panfrost Contributors
++// SPDX-License-Identifier: MIT
++
++//! Clean-room hardware ray-tracing unit (RTU) eligibility gate for Mali 5th-Gen
++//! GPUs (arch >= 13). Requires explicit hardware capability detection so GPUs
++//! without RTU (such as G725/G625) never emit RTU traversal instructions, and
++//! preserves a PANVK_DEBUG=soft_rt differential fallback.
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct RtuCaps {
++    pub arch: u32,
++    pub hw_rtu_present: bool,
++    pub force_soft_rt: bool,
++}
++
++#[allow(dead_code)]
++pub fn use_hw_rtu_traversal(caps: RtuCaps) -> bool {
++    caps.arch >= 13 && caps.hw_rtu_present && !caps.force_soft_rt
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn rtu_gate_requires_v13_hw_cap_and_no_soft_rt_override() {
++        assert!(use_hw_rtu_traversal(RtuCaps {
++            arch: 13,
++            hw_rtu_present: true,
++            force_soft_rt: false,
++        }));
++        assert!(!use_hw_rtu_traversal(RtuCaps {
++            arch: 13,
++            hw_rtu_present: true,
++            force_soft_rt: true,
++        }));
++        assert!(!use_hw_rtu_traversal(RtuCaps {
++            arch: 13,
++            hw_rtu_present: false,
++            force_soft_rt: false,
++        }));
++        assert!(!use_hw_rtu_traversal(RtuCaps {
++            arch: 12,
++            hw_rtu_present: true,
++            force_soft_rt: false,
++        }));
++    }
++}

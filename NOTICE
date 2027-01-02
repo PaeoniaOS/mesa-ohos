@@ -1,0 +1,47 @@
+PaeoniaOS/mesa-ohos Third-Party Attribution & Multi-License Notice
+===================================================================
+
+Primary License
+---------------
+Unless otherwise noted below, all original scripts, Meson cross-file
+templates, build recipes, pure-text Vulkan/EGL ICD manifests, interface
+headers, documentation, and upstream-clean Mesa 3D patches in this
+repository are licensed under the MIT License (`LICENSES/MIT.txt`).
+
+Directory & Patch License Map
+-----------------------------
+1. `wsi-ohos/`, `turnip/`, `venus/`, `icd/`, `scripts/`, `tests/`
+   - License: MIT (`SPDX-License-Identifier: MIT`)
+   - Compatible with upstream Mesa 3D (`https://gitlab.freedesktop.org/mesa/mesa`).
+
+2. `panvk/patches/mr1-*.patch` .. `panvk/patches/mr4-*.patch`
+   - License: MIT (`SPDX-License-Identifier: MIT`)
+   - Upstream-clean Mesa 27.0 Panfrost/PanVK/Kraid patch series.
+
+3. `panvk/patches/local/0001-panvk-kbase-ohos-backend.patch`
+   - License: MIT AND GPL-2.0 WITH Linux-syscall-note
+   - Driver implementation files are licensed under MIT (including portions
+     attributed to Collabora, Ltd. and PaeoniaOS Contributors).
+   - `include/drm-uapi/mali_kbase_ioctl.h` carries upstream Arm Limited
+     userspace ioctl definitions under `GPL-2.0 WITH Linux-syscall-note`
+     (`LICENSES/GPL-2.0-WITH-Linux-syscall-note.txt`), explicitly exempted
+     for UAPI headers by the PaeoniaOS organization hygiene policy.
+
+4. `panvk/angle-on-panvk/patches/*.patch`
+   - License: BSD-3-Clause (`SPDX-License-Identifier: BSD-3-Clause`)
+   - Targets upstream ANGLE (`https://chromium.googlesource.com/angle/angle`).
+   - Full license text: `LICENSES/BSD-3-Clause.txt`.
+   - Permissive and MIT-compatible; allowed by the PaeoniaOS organization
+     SPDX gate (`BSD-3-Clause`).
+
+No Proprietary Assets
+---------------------
+This repository contains UTF-8 source text, patches, recipes, and pure-text
+manifests only. No compiled binaries, vendor GPU libraries, firmware blobs,
+or proprietary SDK archives are included or redistributed.
+
+Trademarks
+----------
+Arm, Mali, Immortalis, Qualcomm, Adreno, Snapdragon, Imagination, PowerVR,
+Vulkan, OpenGL ES, OpenHarmony, and Linux are trademarks of their respective
+owners and are used solely for technical compatibility identification.
